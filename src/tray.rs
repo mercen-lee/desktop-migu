@@ -1,7 +1,7 @@
 //! The menu bar or notification area. It is the one control that stays
 //! within reach once she has no window and no Dock or taskbar icon.
 use crate::{
-    settings::{SIZES, Settings},
+    settings::{FRAME_RATES, SIZES, Settings},
     strings::{Language, PRODUCT},
 };
 
@@ -9,6 +9,7 @@ use crate::{
 pub enum Command {
     ToggleSound,
     SetSize(u16),
+    SetFps(u16),
     ToggleStartup,
     Quit,
 }
@@ -107,6 +108,7 @@ mod native {
     pub struct Tray {
         _icon: TrayIcon,
         sound: CheckMenuItem,
+        rates: Vec<(u16, CheckMenuItem)>,
         sizes: Vec<(u16, CheckMenuItem)>,
         startup: CheckMenuItem,
     }
@@ -128,8 +130,15 @@ mod native {
                 size.append(&item)?;
                 sizes.push((percent, item));
             }
+            let fps = Submenu::new("FPS", true);
+            let mut rates = Vec::new();
+            for rate in FRAME_RATES {
+                let item = CheckMenuItem::new(rate.to_string(), true, rate == settings.fps, None);
+                fps.append(&item)?;
+                rates.push((rate, item));
+            }
             let preferences = Submenu::new(text.settings, true);
-            preferences.append_items(&[&size, &sound, &startup])?;
+            preferences.append_items(&[&size, &fps, &sound, &startup])?;
             let website = MenuItem::new(text.website, true, None);
             let quit = MenuItem::new(text.quit, true, None);
             let menu = Menu::new();
@@ -143,6 +152,10 @@ mod native {
                 .iter()
                 .map(|(percent, item)| (item.id().clone(), *percent))
                 .collect();
+            let rate_ids: Vec<_> = rates
+                .iter()
+                .map(|(rate, item)| (item.id().clone(), *rate))
+                .collect();
             let login = startup.id().clone();
             let website = website.id().clone();
             let (toggle, quit) = (sound.id().clone(), quit.id().clone());
@@ -153,6 +166,8 @@ mod native {
                     Command::ToggleStartup
                 } else if let Some((_, percent)) = size_ids.iter().find(|(id, _)| id == &event.id) {
                     Command::SetSize(*percent)
+                } else if let Some((_, rate)) = rate_ids.iter().find(|(id, _)| id == &event.id) {
+                    Command::SetFps(*rate)
                 } else if event.id == website {
                     return open_website();
                 } else if event.id == quit {
@@ -178,6 +193,7 @@ mod native {
                 _icon: icon,
                 sound,
                 sizes,
+                rates,
                 startup,
             })
         }
@@ -185,6 +201,9 @@ mod native {
         pub fn set_state(&self, settings: Settings, start_on_login: bool) {
             self.sound.set_checked(settings.sound);
             self.startup.set_checked(start_on_login);
+            for (rate, item) in &self.rates {
+                item.set_checked(*rate == settings.fps);
+            }
             for (percent, item) in &self.sizes {
                 item.set_checked(*percent == settings.size_percent);
             }
@@ -254,6 +273,25 @@ mod native {
                         SubMenu {
                             label: text.size.into(),
                             submenu: sizes,
+                            ..Default::default()
+                        }
+                        .into(),
+                        SubMenu {
+                            label: "FPS".into(),
+                            submenu: FRAME_RATES
+                                .into_iter()
+                                .map(|rate| {
+                                    CheckmarkItem {
+                                        label: rate.to_string(),
+                                        checked: rate == self.settings.fps,
+                                        activate: Box::new(move |item: &mut Self| {
+                                            item.send(Command::SetFps(rate))
+                                        }),
+                                        ..Default::default()
+                                    }
+                                    .into()
+                                })
+                                .collect(),
                             ..Default::default()
                         }
                         .into(),

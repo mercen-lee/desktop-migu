@@ -22,6 +22,7 @@ fn a_moving_window_carries_the_current_drawing_without_a_jump_at_the_next() {
     p.button(r, false, 0.92);
     steps(&mut p, 60);
     let (_, from) = p.brain.seat().expect("on the window");
+    p.set_smoothing(true);
     let (shown, frame) = (face(&p), p.frame);
     let by = Vec2::new(0.05, 0.02);
     p.brain.set_ledges(
@@ -40,7 +41,18 @@ fn a_moving_window_carries_the_current_drawing_without_a_jump_at_the_next() {
     p.ride(to - from);
     assert_eq!(p.frame, frame, "the pose waits for its turn");
     assert!((face(&p) - shown).distance(by) < 1e-5);
+    let carried = p.drawing.clone();
     p.step(r);
+    p.interpolate();
+    let d = p.visible();
+    for (old, new) in carried.points.iter().zip(&d.points) {
+        assert!(
+            carried
+                .screen_point(old.truncate())
+                .distance(d.screen_point(new.truncate()))
+                < 1e-5
+        );
+    }
     // Only her own small movements may be left.
     assert!((face(&p) - shown).distance(by) < 0.03, "carried twice");
 }

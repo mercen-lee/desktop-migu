@@ -187,6 +187,74 @@ fn drawing_clock_and_coordinate_spaces() {
 }
 
 #[test]
+fn display_interpolation_preserves_simulation_and_voice() {
+    for hz in [60, 120] {
+        let mut baseline = pet();
+        let mut displayed = pet();
+        baseline.brain.manual = true;
+        displayed.set_smoothing(true);
+        displayed.brain.manual = true;
+        baseline.brain.enter(Walk);
+        displayed.brain.enter(Walk);
+        let mut changes = 0;
+        let mut last = displayed.visible().points.clone();
+        let dt = 1. / hz as f32;
+        for i in 1..=2 * hz {
+            let t = i as f32 * dt;
+            baseline.advance(rig(), dt, t);
+            displayed.advance(rig(), dt, t);
+            displayed.interpolate();
+            let drawing = displayed.visible();
+            changes += usize::from(drawing.points != last);
+            last.clone_from(&drawing.points);
+            assert_eq!(baseline.drawing.points, displayed.drawing.points);
+            assert_eq!(baseline.brain.clock, displayed.brain.clock);
+            assert_eq!(baseline.voice.cue, displayed.voice.cue);
+            assert_eq!(baseline.voice.mouth(), displayed.voice.mouth());
+            assert_eq!(baseline.effects.cue, displayed.effects.cue);
+            assert_eq!(drawing.speech, displayed.voice.mouth());
+        }
+        assert_eq!(displayed.frame, 40);
+        assert!(
+            changes > hz * 5 / 3,
+            "only {changes} distinct displayed poses at {hz} Hz"
+        );
+        displayed.set_smoothing(false);
+        assert!(std::ptr::eq(displayed.visible(), &displayed.drawing));
+    }
+    assert!((physics::H - 1. / 120.).abs() < 1e-8);
+}
+
+#[test]
+fn interpolated_grip_tracks_the_pointer_and_relocation() {
+    let r = rig();
+    let mut p = pet();
+    p.set_smoothing(true);
+    let start = grab_tie(&mut p);
+    for i in 1..=120 {
+        let t = i as f32 / 120.;
+        let q = start + Vec2::new(0.11 + 0.8 * t, 0.55 + 0.3 * t);
+        p.moved(r, q, t);
+        p.advance(r, 1. / 120., t);
+        p.stick();
+        p.interpolate();
+        let d = p.visible();
+        let pin = p.brain.hold.unwrap().position(r, &d.points).truncate();
+        assert!(d.screen_point(pin).distance(q) < 2e-5);
+    }
+    let before = p.visible().points.clone();
+    let offset = Vec2::new(2., -1.);
+    p.relocate(offset);
+    let after = p.visible().points.clone();
+    assert!(
+        before
+            .iter()
+            .zip(after)
+            .all(|(a, b)| (*a + offset.extend(0.)).distance(b) < 2e-5)
+    );
+}
+
+#[test]
 fn desktop_picking_matches_the_visible_pet_and_leaves_gaps_clear() -> Result<()> {
     let r = rig();
     let mut cam = capture::Camera::new(r, 960, 600, 1.)?;

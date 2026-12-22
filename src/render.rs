@@ -60,6 +60,32 @@ pub struct Drawing {
     pub phase: f32,
 }
 impl Drawing {
+    // Interpolate only the displayed mesh. Behaviour, contacts, voice cues,
+    // mouth timing and the live pointer transform keep their original clocks.
+    pub fn between(previous: &Self, current: &Self, amount: f32, turn_delta: f32) -> Self {
+        let mut drawing = current.clone();
+        let amount = amount.clamp(0., 1.);
+        // Align both poses in the current grip frame before blending.
+        // This leaves the pendulum free to rotate at the physics rate.
+        let rotation = Vec2::from_angle(turn_delta);
+        let offset = match (previous.pin, current.pin) {
+            (Some(from), Some(to)) => to - rotation.rotate(from),
+            // Window motion is already baked into the new pose.
+            _ => previous.shift,
+        };
+        let mut lo = Vec2::splat(f32::MAX);
+        let mut hi = Vec2::splat(f32::MIN);
+        for (point, old) in drawing.points.iter_mut().zip(&previous.points) {
+            let aligned = (rotation.rotate(old.truncate()) + offset).extend(old.z);
+            *point = aligned.lerp(*point, amount);
+            lo = lo.min(point.truncate());
+            hi = hi.max(point.truncate());
+        }
+        drawing.revision = Self::next_revision();
+        drawing.bounds = (lo, hi);
+        drawing.turn(current.rotation.to_angle(), current.pivot);
+        drawing
+    }
     pub fn new(r: &Rig) -> Self {
         Self {
             revision: 0,

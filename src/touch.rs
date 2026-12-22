@@ -50,7 +50,7 @@ impl TouchInput {
             // a small plush still leaves room for empty-stage gestures.
             let px = scale_factor as f32 / view.scale;
             let radius = (11. * px).min(0.10);
-            let hit = pet.drawing.pick_near(r, q, radius);
+            let hit = pet.visible().pick_near(r, q, radius);
             let anchor = hit.map_or(q, |h| h.pos.truncate());
             self.primary = Some(Finger {
                 id,

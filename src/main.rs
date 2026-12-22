@@ -252,6 +252,7 @@ struct Stage {
     start: Instant,
     last: Instant,
     next: Instant,
+    next_display: Instant,
     hidden: bool,
     settings: Settings,
     tutorial: Option<Tutorial>,
@@ -332,6 +333,7 @@ impl Stage {
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64,
             limits,
         );
+        pet.set_smoothing(settings.fps > 20);
         if desktop.is_some() {
             pet.brain.x = pet.brain.edge() * 0.82;
             pet.pose(&rig);
@@ -361,6 +363,7 @@ impl Stage {
             start,
             last: start,
             next: start,
+            next_display: start,
             hidden: false,
             settings,
             tutorial,
@@ -607,8 +610,9 @@ impl Stage {
         } else {
             desktop.cursor()
         };
-        let hit = cursor
-            .is_some_and(|pos| desktop::on_pet(&self.pet.drawing, &self.rig, self.view.world(pos)));
+        let hit = cursor.is_some_and(|pos| {
+            desktop::on_pet(self.pet.visible(), &self.rig, self.view.world(pos))
+        });
         // Only layer-shell needs an input region. When we have a global
         // cursor, keep the overlay click-through until it reaches the pet.
         if self.pane.is_layer() {
@@ -765,9 +769,6 @@ impl Stage {
         Ok(moved)
     }
 
-    // The rig can wake at 120 Hz. Only a new exposure or a slide along with
-    // a window or the hand invalidates the window. An OS repaint always
-    // reuses the same drawing.
     fn update(&mut self, now: Instant) -> Result<()> {
         self.pump_platform(now)?;
         let mut slide = self.update_windows(now)?;
@@ -813,7 +814,24 @@ impl Stage {
             self.pet.until_next()
         };
         self.next = now + Duration::from_secs_f32(interval);
-        if first || slid || previous != self.pet.frame || self.leaving.is_some() {
+        // The default keeps the original event-driven redraws. At higher rates
+        // physics and input can wake earlier than the next display deadline.
+        let redraw = if self.settings.fps == 20 {
+            first || slid || previous != self.pet.frame || self.leaving.is_some()
+        } else {
+            let due = now >= self.next_display;
+            if due {
+                let period = Duration::from_secs_f64(1. / f64::from(self.settings.fps));
+                self.next_display += period;
+                if self.next_display <= now {
+                    self.next_display = now + period;
+                }
+                self.pet.interpolate();
+            }
+            self.next = self.next.min(self.next_display);
+            due
+        };
+        if redraw {
             if self.pane.is_layer() {
                 self.draw()?;
             } else {
@@ -863,7 +881,7 @@ impl Stage {
                 &mut enc,
                 &target,
                 &self.view,
-                &self.pet.drawing,
+                self.pet.visible(),
                 guide,
                 &scene,
             );
@@ -874,7 +892,7 @@ impl Stage {
                 ..self.view
             };
             self.renderer
-                .paint(&mut enc, &target, &view, &self.pet.drawing);
+                .paint(&mut enc, &target, &view, self.pet.visible());
         }
         self.renderer.q.submit([enc.finish()]);
         frame.present();
@@ -890,7 +908,7 @@ impl Stage {
                 &mut enc,
                 &target,
                 &old.view,
-                &self.pet.drawing,
+                self.pet.visible(),
                 guide,
                 &scene,
             );
@@ -1078,10 +1096,10 @@ fn pet_regions(pet: &Pet, rig: &Rig, view: &View, dpi: f32) -> Option<Vec<(f32, 
         let mut lo = Vec2::splat(f32::INFINITY);
         let mut hi = Vec2::splat(f32::NEG_INFINITY);
         for index in part.vertices.clone() {
-            let Some(point) = pet.drawing.points.get(index) else {
+            let Some(point) = pet.visible().points.get(index) else {
                 continue;
             };
-            let screen = view.screen(pet.drawing.screen_point(point.truncate()));
+            let screen = view.screen(pet.visible().screen_point(point.truncate()));
             lo = lo.min(screen);
             hi = hi.max(screen);
         }
@@ -1091,7 +1109,7 @@ fn pet_regions(pet: &Pet, rig: &Rig, view: &View, dpi: f32) -> Option<Vec<(f32, 
         rects.push((lo.x - pad, lo.y - pad, hi.x + pad, hi.y + pad));
     }
     if rects.is_empty() {
-        let (lo, hi) = pet.drawing.bounds();
+        let (lo, hi) = pet.visible().bounds();
         let a = view.screen(lo);
         let b = view.screen(hi);
         if !a.is_finite() || !b.is_finite() {
@@ -1163,6 +1181,15 @@ impl ApplicationHandler<Command> for App {
         match command {
             Command::ToggleSound => stage.toggle_sound(),
             Command::SetSize(percent) => stage.set_size(percent),
+            Command::SetFps(fps) => {
+                if fps != stage.settings.fps && settings::FRAME_RATES.contains(&fps) {
+                    stage.settings.fps = fps;
+                    stage.settings.save();
+                    stage.pet.set_smoothing(fps > 20);
+                    stage.next_display = Instant::now();
+                    stage.next = stage.next_display;
+                }
+            }
             Command::ToggleStartup => {
                 if let Err(e) = autostart::set_enabled(!self.start_on_login) {
                     eprintln!("Could not update startup setting: {e:#}");

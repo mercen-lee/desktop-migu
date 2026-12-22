@@ -4,11 +4,13 @@ use crate::strings::APP_ID;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
+pub const FRAME_RATES: [u16; 3] = [20, 60, 120];
 const DEFAULT_SIZE: u16 = 100;
 pub const SIZES: [u16; 4] = [50, DEFAULT_SIZE, 150, 200];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
+    pub fps: u16,
     pub sound: bool,
     pub tutorial_done: bool,
     pub size_percent: u16,
@@ -17,6 +19,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            fps: FRAME_RATES[0],
             sound: true,
             tutorial_done: false,
             size_percent: DEFAULT_SIZE,
@@ -57,6 +60,11 @@ impl Settings {
         let default = Self::default();
         let get = |key: &str, or| value[key].as_bool().unwrap_or(or);
         Self {
+            fps: value["fps"]
+                .as_u64()
+                .and_then(|fps| u16::try_from(fps).ok())
+                .filter(|fps| FRAME_RATES.contains(fps))
+                .unwrap_or(default.fps),
             sound: get("sound", default.sound),
             tutorial_done: get("tutorial_done", default.tutorial_done),
             size_percent: value["size_percent"]
@@ -71,6 +79,7 @@ impl Settings {
         format!(
             "{:#}\n",
             json!({
+                "fps": self.fps,
                 "sound": self.sound,
                 "tutorial_done": self.tutorial_done,
                 "size_percent": self.size_percent,
@@ -107,6 +116,7 @@ mod tests {
     #[test]
     fn choices_survive_a_round_trip_and_bad_files_fall_back() {
         let s = Settings {
+            fps: 120,
             sound: false,
             tutorial_done: true,
             size_percent: 150,
@@ -114,6 +124,20 @@ mod tests {
         assert_eq!(Settings::parse(&s.text()), s);
         for text in ["", "{", "[]", r#"{"sound": 3}"#] {
             assert_eq!(Settings::parse(text), Settings::default());
+        }
+    }
+
+    #[test]
+    fn frame_rate_defaults_to_the_original_drawing_clock() {
+        for text in [r#"{}"#, r#"{"fps":0}"#, r#"{"fps":90}"#, r#"{"fps":65596}"#] {
+            assert_eq!(Settings::parse(text).fps, 20);
+        }
+        for fps in [20, 60, 120] {
+            let settings = Settings {
+                fps,
+                ..Settings::default()
+            };
+            assert_eq!(Settings::parse(&settings.text()), settings);
         }
     }
 

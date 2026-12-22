@@ -16,9 +16,12 @@ pub struct Pet {
     pub voice: Voice,
     pub effects: crate::effects::Effects,
     pub pointer: Gesture,
-    // Only published drawings are painted or picked. The working mesh
-    // follows input between exposures, including a grab and release that
-    // both happen before the next drawing.
+    // The animation clock publishes at 20 Hz. Extra frames are only used
+    // for painting and picking, never as input to the next physics step.
+    smoothing: bool,
+    previous: Option<(u64, f32, Drawing)>,
+    published_turn: f32,
+    display: Option<Drawing>,
     pub drawing: Drawing,
     live: Drawing,
     // The last hand movement can arrive in the same event as the release.
@@ -49,6 +52,10 @@ impl Pet {
             voice: Voice::new(seed),
             effects: Default::default(),
             pointer: Gesture::default(),
+            smoothing: false,
+            previous: None,
+            published_turn: 0.,
+            display: None,
             drawing: Drawing::new(r),
             live: Drawing::new(r),
             pending_drag: Vec2::ZERO,
@@ -76,11 +83,51 @@ impl Pet {
     pub fn physics_drawing(&self) -> &Drawing {
         &self.live
     }
+    pub fn set_smoothing(&mut self, enabled: bool) {
+        self.smoothing = enabled;
+        self.previous = None;
+        self.display = None;
+    }
+    pub fn visible(&self) -> &Drawing {
+        self.display.as_ref().unwrap_or(&self.drawing)
+    }
+    pub fn interpolate(&mut self) {
+        self.display = None;
+        if self.brain.tail_grip.is_some() {
+            self.display = Some(self.live.clone());
+            return;
+        }
+        let Some((serial, turn, old)) = &self.previous else {
+            return;
+        };
+        if *serial != self.brain.serial {
+            return;
+        }
+        let current = &self.drawing;
+        let amount = self.bank / DT;
+        if matches!(self.brain.act, Hold | Hang) {
+            if let (Some(_), Some(pin), Some(live_pin)) = (old.pin, current.pin, self.live.pin) {
+                let mut d = Drawing::between(old, current, amount, self.published_turn - turn);
+                d.turn(self.roll() - self.published_turn, pin);
+                let (lo, hi) = d.rotated_bounds();
+                d.shift = confine(
+                    self.live.screen_point(live_pin) - pin,
+                    lo,
+                    hi,
+                    self.brain.limits,
+                );
+                self.display = Some(d);
+            }
+        } else if old.pin.is_none() && current.pin.is_none() {
+            self.display = Some(Drawing::between(old, current, amount, 0.));
+        }
+    }
     /// Process every input, but only expose the result on the drawing clock.
     pub fn moved(&mut self, r: &Rig, q: Vec2, t: f32) -> bool {
         let b = &mut self.brain;
         let d = &mut self.live;
-        self.pointer.moved(q, t, b, r, &self.drawing);
+        self.pointer
+            .moved(q, t, b, r, self.display.as_ref().unwrap_or(&self.drawing));
         if self
             .tails
             .drag(r, d, b, &self.live_capsules, &mut self.contacts)
@@ -148,7 +195,7 @@ impl Pet {
     }
     pub fn button(&mut self, r: &Rig, down: bool, t: f32) {
         if down {
-            let hit = self.brain.pointer.and_then(|q| self.drawing.pick(r, q));
+            let hit = self.brain.pointer.and_then(|q| self.visible().pick(r, q));
             self.pointer.press(t, &mut self.brain, hit, 0.);
         } else {
             if let Some(hit) = self.brain.tail_grip {
@@ -173,6 +220,12 @@ impl Pet {
         self.brain.relocate(by);
         self.pointer.relocate(by);
         self.drawing.relocate(by);
+        if let Some((_, _, old)) = &mut self.previous {
+            old.relocate(by);
+        }
+        if let Some(d) = &mut self.display {
+            d.relocate(by);
+        }
         self.live.relocate(by);
         for capsule in &mut self.live_capsules {
             capsule.relocate(offset);
@@ -292,12 +345,17 @@ impl Pet {
         self.simulated = 0;
     }
     fn draw_step(&mut self, r: &Rig, steps: usize) {
+        let serial = self.cel.as_ref().map(|(serial, _)| *serial);
         self.brain.tick();
         self.voice.tick(&self.brain);
         self.frame += 1;
         self.sample(r);
         self.simulate(r, steps);
-        self.publish();
+        let old = self.publish();
+        if self.smoothing {
+            self.previous = serial.map(|serial| (serial, self.published_turn, old));
+        }
+        self.published_turn = self.posed_turn;
         self.effects.tick(
             &self.brain,
             r,
@@ -309,15 +367,19 @@ impl Pet {
         self.sample(r);
         self.simulate(r, SUBSTEPS);
         self.publish();
+        self.published_turn = self.posed_turn;
+        self.previous = None;
+        self.display = None;
         self.effects.reposition(&self.brain, r, &mut self.drawing);
     }
-    fn publish(&mut self) {
+    fn publish(&mut self) -> Drawing {
         let comics = self.drawing.comics;
         let sprites = std::mem::take(&mut self.drawing.sprites);
-        self.drawing = self.live.clone();
+        let old = std::mem::replace(&mut self.drawing, self.live.clone());
         self.pending_drag = Vec2::ZERO;
         self.drawing.comics = comics;
         self.drawing.sprites = sprites;
+        old
     }
     fn sample(&mut self, r: &Rig) {
         let b = &self.brain;
