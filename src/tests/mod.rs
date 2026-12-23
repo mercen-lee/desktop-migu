@@ -445,33 +445,6 @@ fn remote_pointer_shake_works_before_calibration_even_at_the_screen_edge() {
 }
 
 #[test]
-fn exact_pointer_sample_retargets_a_remote_chase() {
-    let mut p = pet();
-    let guess = Vec2::new(p.brain.edge(), 1.48);
-    let mut t = 1.;
-    for direction in [1., -1., 1., -1., 1., -1.] {
-        for _ in 0..4 {
-            p.moved_remote(rig(), guess, Vec2::X * direction * 10., t);
-            t += 0.03;
-        }
-    }
-    assert!(p.brain.chase_active);
-    let real = Vec2::new(-p.brain.edge(), 1.15);
-    p.moved(rig(), real, t);
-    assert_eq!(p.brain.pointer, Some(real));
-    let from = p.brain.x;
-    let mut chased_left = false;
-    for _ in 0..300 {
-        p.step(rig());
-        if p.brain.x < from - 0.2 {
-            chased_left = true;
-            break;
-        }
-    }
-    assert!(chased_left, "kept the estimated target: {:?}", p.brain.act);
-}
-
-#[test]
 fn estimated_motion_over_the_pet_cannot_pat_or_call_on_noise() {
     let mut p = pet();
     for i in 0..40 {

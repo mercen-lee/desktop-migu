@@ -15,14 +15,7 @@ use glam::Vec2;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
-use std::{
-    cell::RefCell,
-    collections::VecDeque,
-    ffi::c_void,
-    ptr::NonNull,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, collections::VecDeque, ffi::c_void, ptr::NonNull, rc::Rc, time::Instant};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
     backend::WaylandError,
@@ -299,7 +292,6 @@ pub struct Layer {
     calib_raw: f32,
     calib_screen: f32,
     motion_delta: Vec2,
-    probe: Option<Instant>,
     input_warned: bool,
     own_window: Option<compositor::LogicalRect>,
     window_revision: Option<u64>,
@@ -508,7 +500,6 @@ impl Layer {
             calib_raw: 0.,
             calib_screen: 0.,
             motion_delta: Vec2::ZERO,
-            probe: None,
             input_warned: false,
             own_window: None,
             window_revision: None,
@@ -602,33 +593,10 @@ impl Layer {
         let mut exact_motion = Vec2::ZERO;
         let mut events = Vec::new();
         let factor = self.dpi as f32;
-        let mut probed = false;
         while let Some(input) = self.state.input.pop_front() {
             match input {
                 InputEvent::Enter(x, y) | InputEvent::Motion(x, y) => {
                     let logical = Vec2::new(x as f32, y as f32);
-                    if self.probe.is_some() && !self.pointer_inside {
-                        trace(&format!("cursor probe got {logical:?}"));
-                        self.motion_cursor = Some(logical);
-                        self.finish_probe();
-                        probed = true;
-                        if !self.region_contains(logical) {
-                            // The enter came from the temporary full-output
-                            // probe region, not from her silhouette. Use the
-                            // exact pointer sample to re-anchor the chase,
-                            // but do not treat it as hover.
-                            events.push(Event::PointerMoved(overlay_point(logical, self.dpi)));
-                            continue;
-                        }
-                    } else if !self.pointer_inside
-                        && !self.pointer_down
-                        && !self.region_contains(logical)
-                    {
-                        // A motion event can still arrive from the brief
-                        // full-output probe after the normal input region
-                        // has been restored. It is not a hover over her.
-                        continue;
-                    }
                     let pos = logical * factor;
                     if self.pointer_inside
                         && let Some(previous) = self.pointer_pos
@@ -657,15 +625,7 @@ impl Layer {
                 }
             }
         }
-        if let Some(started) = self.probe
-            && started.elapsed() > Duration::from_millis(80)
-        {
-            trace("cursor probe timed out");
-            self.finish_probe();
-        }
         if motion_active
-            && !probed
-            && self.probe.is_none()
             && !pointer_was_inside
             && self.override_cursor.is_none()
             && !self.pointer_inside
@@ -843,33 +803,6 @@ impl Layer {
         }
     }
 
-    /// Temporarily cover the output with the input region so the compositor
-    /// reports the real cursor position for one frame. This gives niri an
-    /// exact chase target when a shake is recognised outside her silhouette.
-    pub fn request_cursor_probe(&mut self) {
-        if self.compositor_ipc.supplies_cursor()
-            || self.pointer_inside
-            || self.pointer_down
-            || self.probe.is_some()
-            || self.override_cursor.is_some()
-            || !self
-                .motion
-                .as_ref()
-                .is_some_and(input::PointerInput::active)
-        {
-            return;
-        }
-        let full = [(
-            0,
-            0,
-            self.logical.0.max(1) as i32,
-            self.logical.1.max(1) as i32,
-        )];
-        trace("cursor probe requested");
-        self.probe = Some(Instant::now());
-        self.apply_region(&full);
-    }
-
     fn snapshot_windows(&mut self, seen: Option<u64>) -> Option<(Option<u64>, Vec<WindowRect>)> {
         if !self.compositor_ipc.supports_surfaces() {
             return None;
@@ -937,52 +870,16 @@ impl Layer {
         if self.last_region.as_ref() == Some(&known) {
             return;
         }
-        self.last_region = Some(known);
-        if self.probe.is_none()
-            && let Some(rects) = self.last_region.clone()
-        {
-            self.apply_region(&rects);
-        }
-    }
-
-    fn apply_region(&mut self, rects: &[(i32, i32, i32, i32)]) {
         let region = self.compositor.create_region(&self.qh, ());
-        for &(x, y, width, height) in rects {
+        for &(x, y, width, height) in &known {
             region.add(x, y, width, height);
         }
         self.surface.set_input_region(Some(&region));
         self.surface.commit();
         region.destroy();
+        self.last_region = Some(known);
         let _ = self.conn.flush();
     }
-
-    fn finish_probe(&mut self) {
-        if self.probe.take().is_some() {
-            let rects = self.last_region.clone().unwrap_or_default();
-            self.apply_region(&rects);
-        }
-    }
-
-    fn region_contains(&self, point: Vec2) -> bool {
-        self.last_region.as_ref().is_some_and(|rects| {
-            rects.iter().any(|&(x, y, width, height)| {
-                point.x >= x as f32
-                    && point.y >= y as f32
-                    && point.x < (x + width) as f32
-                    && point.y < (y + height) as f32
-            })
-        })
-    }
-}
-
-fn trace(message: &str) {
-    if std::env::var_os("MIGU_TRACE").is_some() {
-        eprintln!("[migu] {message}");
-    }
-}
-
-fn overlay_point(logical: Vec2, dpi: f64) -> Vec2 {
-    logical * dpi as f32
 }
 
 fn physical_size(logical: (u32, u32), scale: f64, viewporter: bool) -> (u32, u32) {
@@ -1016,18 +913,5 @@ pub fn create_wgpu_surface(
                 raw_window_handle: raw_window,
             })
             .map_err(|e| anyhow!("Wayland wgpu surface: {e}"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn probe_coordinates_follow_fractional_surface_scale_not_desktop_origin() {
-        let logical = Vec2::new(320., 180.);
-        assert_eq!(overlay_point(logical, 1.5), Vec2::new(480., 270.));
-        assert_eq!(physical_size((1280, 720), 1.5, true), (1920, 1080));
-        assert_eq!(physical_size((1280, 720), 1.5, false), (2560, 1440));
     }
 }

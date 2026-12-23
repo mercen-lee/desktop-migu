@@ -277,7 +277,6 @@ struct Stage {
     touch: touch::TouchInput,
     // When the mouse was last heard of.
     seen: f32,
-    cursor_probed: bool,
     start: Instant,
     last: Instant,
     next: Instant,
@@ -406,7 +405,6 @@ impl Stage {
             pet,
             touch: Default::default(),
             seen: 0.,
-            cursor_probed: false,
             start,
             last: start,
             next: start,
@@ -675,24 +673,6 @@ impl Stage {
             }
         } else if self.pet.brain.pointer.is_some() {
             self.touch.cancel(&mut self.pet, t);
-        }
-        // niri has no global cursor IPC. Probe the real cursor when a shake
-        // summons her, and again before she stops or jumps to catch it.
-        let probe_act = matches!(
-            self.pet.brain.act,
-            brain::Action::Notice | brain::Action::Tiptoe | brain::Action::Leap
-        );
-        if probe_act {
-            if self.pet.brain.chase_active
-                && !self.cursor_probed
-                && cursor.is_none()
-                && let Some(desktop) = &mut self.desktop
-            {
-                self.cursor_probed = true;
-                desktop.probe_cursor();
-            }
-        } else {
-            self.cursor_probed = false;
         }
         Ok(())
     }
