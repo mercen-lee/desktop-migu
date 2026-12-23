@@ -502,6 +502,14 @@ impl Desktop {
         None
     }
 
+    /// Ask the platform for one exact cursor sample when a gesture needs it.
+    pub fn probe_cursor(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let linux::State::Wayland(layer) = &self.state {
+            layer.borrow_mut().request_cursor_probe();
+        }
+    }
+
     /// Restrict pointer input to the pet's current bounding box. Platforms
     /// with native per-window hit testing ignore this.
     pub fn set_pointer_region(&mut self, rects: Option<&[(f32, f32, f32, f32)]>) {
