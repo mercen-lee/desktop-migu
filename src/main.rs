@@ -680,9 +680,6 @@ impl Stage {
             }
             self.leaving = None;
         }
-        if self.leaving.is_some() {
-            self.pane.request_redraw();
-        }
         let Some(tutorial) = &mut self.tutorial else {
             return;
         };
@@ -694,7 +691,6 @@ impl Stage {
             self.tutorial = None;
             self.reframe(1., None);
         }
-        self.pane.request_redraw();
     }
     // Keep following the hand after the overlay changes windows or displays.
     fn carry(&mut self) {
@@ -1047,7 +1043,7 @@ impl Stage {
 
     // The rig can wake at 120 Hz. Reuse the drawing between exposures,
     // including when it slides or spins under the hand.
-    fn update(&mut self, now: Instant) -> Result<()> {
+    fn update(&mut self, now: Instant, draw_inline: bool) -> Result<()> {
         self.pump_platform(now)?;
         #[cfg(target_os = "linux")]
         self.follow_layer(now);
@@ -1094,10 +1090,11 @@ impl Stage {
         self.next = now + Duration::from_secs_f32(interval);
         if first
             || previous != self.pet.frame
+            || self.tutorial.is_some()
             || self.leaving.is_some()
             || self.pet.drawing.moved_since(self.shown, self.view.scale)
         {
-            if self.pane.is_layer() {
+            if self.pane.is_layer() || draw_inline {
                 self.draw()?;
             } else {
                 self.pane.request_redraw();
@@ -1780,14 +1777,28 @@ impl ApplicationHandler<Command> for App {
         if let Some(update) = self.updates.next_check() {
             wake = wake.min(update);
         }
-        for (index, s) in self.stages.iter_mut().enumerate() {
+        // On Windows, winit returns here after a single WM_PAINT. A moving
+        // window can request another paint before its neighbors get theirs.
+        // Draw each changed stage on its own tick when sharing the loop.
+        let draw_inline = cfg!(windows) && self.stages.len() > 1;
+        // Don't make the hand wait for every other pose and presentation.
+        let first = if draw_inline {
+            self.stages
+                .iter()
+                .position(|s| s.pet.brain.act == brain::Action::Hold)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        for index in (first..self.stages.len()).chain(0..first) {
+            let s = &mut self.stages[index];
             if now >= s.next {
                 let result = if s.hidden {
                     // An unplugged display may leave its overlay occluded.
                     s.next = now + Duration::from_secs(1);
                     s.update_windows(now).map(|_| ())
                 } else {
-                    s.update(now)
+                    s.update(now, draw_inline)
                 };
                 if let Err(e) = result {
                     self.stage_failed(el, index, e);

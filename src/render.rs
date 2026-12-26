@@ -306,6 +306,8 @@ pub struct Renderer {
     pub frugal: bool,
     tile_layout: BindGroupLayout,
     seam_layout: BindGroupLayout,
+    face: RenderPipeline,
+    face_end: u32,
     figure: RenderPipeline,
     trace: RenderPipeline,
     outline: RenderPipeline,
@@ -333,6 +335,9 @@ impl Renderer {
         );
         let attributes = buf(BufferUsages::VERTEX, bytemuck::cast_slice(&rig.fabric));
         let visible = rig.visible_indices();
+        // The face comes first, but a capture of an isolated panel can omit it.
+        let face_end =
+            visible.partition_point(|&i| rig.fabric[i as usize].part as usize == crate::rig::FACE);
         let indices = buf(BufferUsages::INDEX, bytemuck::cast_slice(visible));
         // Share the ink function and frame uniform, including the optional
         // boiling phase, between the figure and the comic marks.
@@ -485,34 +490,38 @@ impl Renderer {
                 cache: None,
             })
         };
-        let figure = pipeline(
-            &shader,
-            "Fabric",
-            "figure",
-            "flats",
-            &[&layout],
-            &[
-                VertexBufferLayout {
-                    array_stride: 12,
-                    step_mode: VertexStepMode::Vertex,
-                    attributes: &vertex_attr_array![0=>Float32x3],
-                },
-                VertexBufferLayout {
-                    array_stride: size_of::<Fabric>() as u64,
-                    step_mode: VertexStepMode::Vertex,
-                    attributes: &vertex_attr_array![1=>Float32x2,2=>Float32x3,3=>Uint32,4=>Uint32,5=>Float32x2,6=>Uint32x2],
-                },
-            ],
-            &[TextureFormat::Rgba8Unorm, TextureFormat::Rg16Float],
-            None,
-            Some(DepthStencilState {
-                format: TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: CompareFunction::Less,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-        );
+        let fabric = |name, fs| {
+            pipeline(
+                &shader,
+                name,
+                "figure",
+                fs,
+                &[&layout],
+                &[
+                    VertexBufferLayout {
+                        array_stride: 12,
+                        step_mode: VertexStepMode::Vertex,
+                        attributes: &vertex_attr_array![0=>Float32x3],
+                    },
+                    VertexBufferLayout {
+                        array_stride: size_of::<Fabric>() as u64,
+                        step_mode: VertexStepMode::Vertex,
+                        attributes: &vertex_attr_array![1=>Float32x2,2=>Float32x3,3=>Uint32,4=>Uint32,5=>Float32x2,6=>Uint32x2],
+                    },
+                ],
+                &[TextureFormat::Rgba8Unorm, TextureFormat::Rg16Float],
+                None,
+                Some(DepthStencilState {
+                    format: TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: CompareFunction::Less,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+            )
+        };
+        let face = fabric("Face", "face_flats");
+        let figure = fabric("Fabric", "flats");
         let trace = pipeline(
             &shader,
             "Trace boundaries",
@@ -580,6 +589,8 @@ impl Renderer {
             frugal: false,
             tile_layout,
             seam_layout,
+            face,
+            face_end: face_end as u32,
             figure,
             trace,
             outline,
@@ -721,12 +732,14 @@ impl Renderer {
                     }),
                     ..Default::default()
                 });
-                pass.set_pipeline(&self.figure);
+                pass.set_pipeline(&self.face);
                 pass.set_bind_group(0, &self.group, &[]);
                 pass.set_vertex_buffer(0, self.positions.slice(..));
                 pass.set_vertex_buffer(1, self.attributes.slice(..));
                 pass.set_index_buffer(self.indices.slice(..), IndexFormat::Uint32);
-                pass.draw_indexed(0..self.count, 0, 0..1);
+                pass.draw_indexed(0..self.face_end, 0, 0..1);
+                pass.set_pipeline(&self.figure);
+                pass.draw_indexed(self.face_end..self.count, 0, 0..1);
             }
             {
                 let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -737,6 +750,12 @@ impl Renderer {
                 pass.set_pipeline(&self.trace);
                 pass.set_bind_group(0, &self.group, &[]);
                 pass.set_bind_group(1, &self.tile.group, &[]);
+                // The pose is centered in the tile before the hand rotates it.
+                // Keep a cell of padding for the trace shader's neighbor reads.
+                let cells = edge / 4;
+                let inset = (Vec2::splat(span) - (hi - lo)) * (0.5 * cells as f32 / span);
+                let [x, y] = (inset - Vec2::ONE).as_uvec2().to_array();
+                pass.set_scissor_rect(x, y, cells - 2 * x, cells - 2 * y);
                 pass.draw(0..3, 0..1);
             }
         }
