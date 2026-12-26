@@ -70,6 +70,7 @@ use std::cell::RefCell;
 
 /// The native surface behind a pane: an ordinary winit window or the Wayland
 /// layer-shell overlay that acts as the desktop window.
+#[derive(Clone)]
 enum PaneTarget {
     Window(Arc<Window>),
     #[cfg(target_os = "linux")]
@@ -198,6 +199,22 @@ struct Pane {
     config: wgpu::SurfaceConfiguration,
 }
 impl Pane {
+    // wgpu reports configuration failures through the device error sink. Its
+    // default handler panics, which turned a compositor/driver mismatch into
+    // an application crash before we could choose another backend.
+    fn configure(
+        surface: &wgpu::Surface<'_>,
+        device: &wgpu::Device,
+        config: &wgpu::SurfaceConfiguration,
+    ) -> Result<()> {
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        surface.configure(device, config);
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+            anyhow::bail!("Could not configure the graphics surface: {error}");
+        }
+        Ok(())
+    }
+
     fn new(
         target: PaneTarget,
         surface: wgpu::Surface<'static>,
@@ -240,7 +257,7 @@ impl Pane {
             config.present_mode = wgpu::PresentMode::Mailbox;
         }
         config.desired_maximum_frame_latency = 1;
-        surface.configure(device, &config);
+        Self::configure(&surface, device, &config)?;
         Ok(Self {
             surface,
             target,
@@ -262,9 +279,14 @@ impl Pane {
         if size.width == 0 || size.height == 0 {
             return false;
         }
+        let old = self.config.clone();
         self.config.width = size.width;
         self.config.height = size.height;
-        self.surface.configure(device, &self.config);
+        if let Err(error) = Self::configure(&self.surface, device, &self.config) {
+            self.config = old;
+            eprintln!("{error:#}");
+            return false;
+        }
         true
     }
     fn request_redraw(&self) {
@@ -322,10 +344,16 @@ struct Stage {
     retry_audio: Instant,
     // She last moved with a window or the hand between two drawings.
     slid: Option<Instant>,
+    shown: [Vec2; 4],
     // Fields drop in order. The graphics driver still talks to the overlay's
     // Wayland connection while it shuts down, so that has to go last.
     #[cfg(target_os = "linux")]
-    _layer: Option<Rc<RefCell<desktop::wayland::Layer>>>,
+    layer: Option<Rc<RefCell<desktop::wayland::Layer>>>,
+    // A Wayland button release is delivered to the surface of the press.
+    #[cfg(target_os = "linux")]
+    grab: Option<Pane>,
+    #[cfg(target_os = "linux")]
+    failed_output: Option<String>,
 }
 impl Stage {
     /// On the desktop, `lesson` is the ordinary window for the tutorial.
@@ -368,19 +396,26 @@ impl Stage {
         let surface = home.create_surface(&instance)?;
         // A second launch may target a different output. Check presentation
         // support before sharing the first window's GPU with the new surface.
+        #[cfg(windows)]
+        let display = desktop.as_ref().and_then(desktop::DisplayGpu::for_desktop);
+        #[cfg(windows)]
+        let shared = others.iter().find(|s| {
+            display.as_ref().is_none_or(|gpu| gpu.matches(&s.adapter))
+                && s.adapter.is_surface_supported(&surface)
+        });
+        #[cfg(not(windows))]
         let shared = others.first();
         #[cfg(target_os = "linux")]
         let shared = shared.filter(|stage| stage.adapter.is_surface_supported(&surface));
-        let (adapter, device, queue, rig) = if let Some(first) = shared {
+        let (adapter, device, queue) = if let Some(first) = shared {
             (
                 first.adapter.clone(),
                 first.renderer.d.clone(),
                 first.renderer.q.clone(),
-                first.rig.clone(),
             )
         } else {
             #[cfg(windows)]
-            let adapter = desktop::display_adapter(&instance, &surface, desktop.as_ref()).await?;
+            let adapter = desktop::display_adapter(&instance, &surface, display.as_ref()).await?;
             #[cfg(not(windows))]
             let adapter = render::adapter(&instance, Some(&surface)).await?;
             #[cfg(target_os = "linux")]
@@ -390,9 +425,60 @@ impl Stage {
                 adapter
             };
             let (device, queue) = adapter.request_device(&Default::default()).await?;
-            let rig = Rig::for_christmas(santa)?;
-            (adapter, device, queue, Rc::new(rig))
+            (adapter, device, queue)
         };
+        let rig = match others.first() {
+            Some(stage) => stage.rig.clone(),
+            None => Rc::new(Rig::for_christmas(santa)?),
+        };
+        // Both panes must work on the same device. In particular the lesson
+        // can use an ordinary Wayland window while the desktop uses a layer.
+        let open = |surface, adapter: &wgpu::Adapter, device: &wgpu::Device| -> Result<_> {
+            let pane = Pane::new(home.clone(), surface, adapter, device, transparent)?;
+            let Some(window) = &lesson else {
+                return Ok((pane, None));
+            };
+            let target = PaneTarget::Window(window.clone());
+            let surface = target.create_surface(&instance)?;
+            let front = Pane::new(target, surface, adapter, device, false)?;
+            anyhow::ensure!(
+                front.config.format == pane.config.format,
+                "The two windows need different formats"
+            );
+            Ok((front, Some(pane)))
+        };
+        let panes = open(surface, &adapter, &device);
+        #[cfg(target_os = "linux")]
+        let setup = match panes {
+            // A driver can advertise Vulkan presentation support but reject
+            // the queue when we configure the swapchain. Try EGL once.
+            Err(error)
+                if !home.is_layer() && adapter.get_info().backend == wgpu::Backend::Vulkan =>
+            {
+                let retry = async {
+                    let surface = home.create_surface(&instance)?;
+                    let gl = render::gl_adapter(&instance, &surface)
+                        .context("No compatible OpenGL adapter")?;
+                    let (device, queue) = gl.request_device(&Default::default()).await?;
+                    let panes = open(surface, &gl, &device)?;
+                    eprintln!("Vulkan could not configure the window ({error:#}). Using OpenGL.");
+                    Ok::<_, anyhow::Error>((gl, device, queue, panes))
+                };
+                retry
+                    .await
+                    .with_context(|| format!("OpenGL fallback failed after {error:#}"))
+            }
+            other => other.map(|panes| (adapter, device, queue, panes)),
+        };
+        #[cfg(target_os = "linux")]
+        let (adapter, device, queue, (pane, waiting)) = if transparent {
+            setup.context(OverlayUnavailable)?
+        } else {
+            setup?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (pane, waiting) = panes?;
+        let waiting = waiting.and_then(|home| desktop.take().map(|desktop| (home, desktop)));
         #[cfg(target_os = "linux")]
         if std::env::var_os("MIGU_TRACE").is_some() {
             let info = adapter.get_info();
@@ -401,28 +487,8 @@ impl Stage {
                 info.name,
                 info.backend,
                 info.driver,
-                surface.get_capabilities(&adapter).alpha_modes
+                pane.surface.get_capabilities(&adapter).alpha_modes
             );
-        }
-        let pane = Pane::new(home, surface, &adapter, &device, transparent);
-        #[cfg(target_os = "linux")]
-        let pane = if transparent {
-            pane.context(OverlayUnavailable)
-        } else {
-            pane
-        };
-        let mut pane = pane?;
-        let mut waiting = None;
-        if let Some(window) = lesson {
-            let target = PaneTarget::Window(window);
-            let surface = target.create_surface(&instance)?;
-            let front = Pane::new(target, surface, &adapter, &device, false)?;
-            // The same pipelines draw into both.
-            anyhow::ensure!(
-                front.config.format == pane.config.format,
-                "The two windows need different formats"
-            );
-            waiting = Some(std::mem::replace(&mut pane, front)).zip(desktop.take());
         }
         let card = language.map(|_| Card::new(pane.size(), pane.dpi()));
         let zoom = if language.is_some() {
@@ -477,8 +543,13 @@ impl Stage {
             output: None,
             retry_audio: start,
             slid: None,
+            shown: [Vec2::ZERO; 4],
             #[cfg(target_os = "linux")]
-            _layer: layer,
+            layer,
+            #[cfg(target_os = "linux")]
+            grab: None,
+            #[cfg(target_os = "linux")]
+            failed_output: None,
         })
     }
     fn resize(&mut self) {
@@ -766,6 +837,24 @@ impl Stage {
             desktop.scan(now, false);
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        if let Some(Pane {
+            target: PaneTarget::Layer(layer),
+            ..
+        }) = &self.grab
+        {
+            let released = layer
+                .borrow_mut()
+                .poll()
+                .iter()
+                .any(|e| matches!(e, desktop::Event::Button(false) | desktop::Event::Closed));
+            if released || self.fullscreen() {
+                self.grab = None;
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.end_handover();
+                }
+            }
+        }
         let events = self.desktop.as_mut().map(Desktop::poll).unwrap_or_default();
         for event in events {
             match event {
@@ -791,6 +880,17 @@ impl Stage {
                     }
                 }
                 desktop::Event::Button(pressed) => {
+                    #[cfg(target_os = "linux")]
+                    if !pressed && self.desktop.as_ref().is_some_and(|d| !d.carried) {
+                        self.follow_layer(now);
+                        // This release may have arrived in the same batch as
+                        // the motion that crossed the output boundary.
+                        if self.grab.take().is_some()
+                            && let Some(desktop) = &mut self.desktop
+                        {
+                            desktop.end_handover();
+                        }
+                    }
                     let t = self.start.elapsed().as_secs_f32();
                     self.overlay_button(pressed, t);
                 }
@@ -814,6 +914,74 @@ impl Stage {
         }
         self.pet.button(&self.rig, pressed, t);
     }
+    // Layer-shell binds an overlay to one output. Prepare the new surface
+    // before changing the active desktop so a failed move leaves it usable.
+    #[cfg(target_os = "linux")]
+    fn move_layer(&mut self, name: &str, now: Instant) -> Result<()> {
+        let next = desktop::wayland::Layer::on_output(name)?;
+        let hand = next.cursor().context("KWin lost the pointer")?;
+        let next = Rc::new(RefCell::new(next));
+        let target = PaneTarget::Layer(next.clone());
+        let surface = target.create_surface(&self.instance)?;
+        let pane = Pane::new(target, surface, &self.adapter, &self.renderer.d, true)?;
+        anyhow::ensure!(
+            pane.config.format == self.pane.config.format,
+            "Different output format"
+        );
+        let desktop = self.desktop.as_mut().context("Missing desktop")?;
+        let ratio = pane.dpi() / self.pane.dpi();
+        if desktop.pressed && !desktop.carried {
+            // Keep the implicit grab mapped, but remove all paint and input
+            // on the old screen. Additional crossings keep the same grab.
+            let frame = self.pane.surface.get_current_texture()?;
+            let target = frame.texture.create_view(&Default::default());
+            let mut enc = self.renderer.d.create_command_encoder(&Default::default());
+            render::pass(
+                &mut enc,
+                &target,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
+            self.renderer.submit(enc);
+            frame.present();
+            desktop.set_pointer_region(None);
+            self.grab = Some(std::mem::replace(&mut self.pane, pane));
+        } else {
+            self.pane = pane;
+        }
+        desktop.switch_layer(next.clone(), now);
+        self.layer = Some(next);
+        // update_windows scans the new output and handles fullscreen changes.
+        self.reframe(ratio, Some(hand));
+        self.next = self.last;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn follow_layer(&mut self, now: Instant) {
+        let Some(target) = self
+            .layer
+            .as_ref()
+            .filter(|_| {
+                self.desktop.is_some()
+                    && !self.fullscreen()
+                    && matches!(
+                        self.pet.brain.act,
+                        brain::Action::Hold | brain::Action::Hang
+                    )
+            })
+            .and_then(|layer| layer.borrow().crossing())
+        else {
+            self.failed_output = None;
+            return;
+        };
+        if self.failed_output.as_ref() != Some(&target)
+            && let Err(error) = self.move_layer(&target, now)
+        {
+            eprintln!("Could not move to {target}: {error:#}");
+            self.failed_output = Some(target);
+        }
+    }
+
     /// How far the window under her has moved her.
     fn update_windows(&mut self, now: Instant) -> Result<Vec2> {
         let mut moved = Vec2::ZERO;
@@ -881,6 +1049,8 @@ impl Stage {
     // including when it slides or spins under the hand.
     fn update(&mut self, now: Instant) -> Result<()> {
         self.pump_platform(now)?;
+        #[cfg(target_os = "linux")]
+        self.follow_layer(now);
         let mut slide = self.update_windows(now)?;
         if self.fullscreen() {
             if self.pane.is_layer() {
@@ -906,12 +1076,8 @@ impl Stage {
         }
         self.sync_audio();
         self.poll_desktop()?;
-        let rotation = self.pet.drawing.rotation;
         slide += self.pet.stick();
-        let turned = self.pet.drawing.rotation != rotation;
-        // Smaller steps than a quarter of a pixel cannot be seen.
-        let slid = slide.length() * self.view.scale > 0.25;
-        if slid {
+        if slide.length() * self.view.scale > 0.25 {
             self.slid = Some(now);
         }
         // Stay close behind a moving window, and rest when it does.
@@ -926,7 +1092,11 @@ impl Stage {
             self.pet.until_next()
         };
         self.next = now + Duration::from_secs_f32(interval);
-        if first || slid || turned || previous != self.pet.frame || self.leaving.is_some() {
+        if first
+            || previous != self.pet.frame
+            || self.leaving.is_some()
+            || self.pet.drawing.moved_since(self.shown, self.view.scale)
+        {
             if self.pane.is_layer() {
                 self.draw()?;
             } else {
@@ -953,20 +1123,12 @@ impl Stage {
         // Clear the overlay once and keep its event loop alive. Hiding the
         // native window can suppress the wake-up when fullscreen ends.
         if self.fullscreen() {
-            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Fullscreen pause"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            self.renderer.q.submit([enc.finish()]);
+            render::pass(
+                &mut enc,
+                &target,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
+            self.renderer.submit(enc);
             frame.present();
             return Ok(());
         }
@@ -989,8 +1151,9 @@ impl Stage {
             self.renderer
                 .paint(&mut enc, &target, &view, &self.pet.drawing);
         }
-        self.renderer.q.submit([enc.finish()]);
+        self.renderer.submit(enc);
         frame.present();
+        self.shown = self.pet.drawing.placement();
         // The old window is behind the new one by now. Skip a frame rather
         // than wait if the system has already put it away.
         if let Some(old) = self.leaving.as_mut().filter(|l| !l.hidden)
@@ -1007,7 +1170,7 @@ impl Stage {
                 guide,
                 &scene,
             );
-            self.renderer.q.submit([enc.finish()]);
+            self.renderer.submit(enc);
             frame.present();
         }
         Ok(())

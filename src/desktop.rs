@@ -239,9 +239,23 @@ pub use linux::{launch_count, shell, start_over, x11_adapter, x11_opaque_alpha};
 #[cfg(target_os = "macos")]
 pub use macos::join_all_spaces;
 #[cfg(windows)]
-pub use windows::{brand, display_adapter, give_way, identify};
+pub use windows::{DisplayGpu, brand, display_adapter, give_way, identify};
 
-/// DXGI can enumerate GPUs with no outputs and outputs detached from the desktop.
+// A GDI display's adapter ID takes precedence over DXGI output enumeration.
+// The latter may contain detached outputs or omit the active one.
+#[cfg(any(windows, test))]
+fn owns_monitor(
+    owner: Option<(u32, i32)>,
+    candidate: Option<(u32, i32)>,
+    monitor: isize,
+    outputs: impl Iterator<Item = (isize, bool)>,
+) -> bool {
+    match (owner, candidate) {
+        (Some(expected), Some(actual)) => expected == actual,
+        _ => drives_display(monitor, outputs),
+    }
+}
+
 #[cfg(any(windows, test))]
 fn drives_display(monitor: isize, mut outputs: impl Iterator<Item = (isize, bool)>) -> bool {
     monitor != 0 && outputs.any(|(id, attached)| attached && id == monitor)
@@ -327,6 +341,20 @@ impl Desktop {
     #[cfg(target_os = "linux")]
     pub fn layer(&self) -> Option<Rc<RefCell<wayland::Layer>>> {
         platform::layer(&self.state)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn switch_layer(&mut self, layer: Rc<RefCell<wayland::Layer>>, now: Instant) {
+        // A release from the original grab can arrive in the same poll as a
+        // second crossing. Let carry() finish that release on the new output.
+        let held = self.pressed && (!self.carried || platform::button(&self.state));
+        self.state = linux::State::Wayland(layer);
+        self.windows.clear();
+        self.next_windows = now;
+        self.carried = self.pressed;
+        if held {
+            self.begin_handover();
+        }
     }
 
     pub fn same_screen(&self, other: &Self) -> bool {
@@ -719,6 +747,18 @@ mod tests {
             #[cfg(target_os = "macos")]
             top: 0.,
         }
+    }
+
+    #[test]
+    fn the_display_owner_wins_even_when_the_first_adapter_reports_the_monitor() {
+        let igpu = Some((13, 0));
+        let dgpu = Some((13, 1));
+        let attached = || [(7, true)].into_iter();
+        assert!(!owns_monitor(dgpu, igpu, 7, attached()));
+        assert!(owns_monitor(dgpu, dgpu, 7, std::iter::empty()));
+        assert!(owns_monitor(igpu, igpu, 7, attached()));
+        assert!(owns_monitor(None, dgpu, 7, attached()));
+        assert!(!owns_monitor(None, igpu, 7, std::iter::empty()));
     }
 
     #[test]

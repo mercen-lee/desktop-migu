@@ -137,6 +137,10 @@ impl Compositor {
         !matches!(self, Self::Other)
     }
 
+    pub fn is_kwin(&self) -> bool {
+        matches!(self, Self::Kwin(_))
+    }
+
     pub fn supplies_cursor(&self) -> bool {
         matches!(
             self,
@@ -159,6 +163,23 @@ impl Compositor {
             Self::Socket { output, .. } => Some(output.clone()),
             Self::Kwin(kwin) => kwin.focused_output(),
             Self::Other => None,
+        }
+    }
+
+    /// The named output for an explicit layer-shell binding.
+    pub fn output(&self, name: &str) -> Option<Output> {
+        match self {
+            Self::Kwin(kwin) => kwin.output(name),
+            Self::Socket { output, .. } if output.name == name => Some(output.clone()),
+            Self::Socket { .. } | Self::Other => None,
+        }
+    }
+
+    /// The output containing KWin's latest global cursor position.
+    pub fn cursor_output(&self) -> Option<Output> {
+        match self {
+            Self::Kwin(kwin) => kwin.cursor_output(),
+            Self::Socket { .. } | Self::Other => None,
         }
     }
 

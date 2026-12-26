@@ -183,3 +183,43 @@ fn a_spin_turns_the_displayed_pose_between_drawings() {
         assert!(peak < 1200. / rate as f32, "{mode:?}: {peak}°");
     }
 }
+
+#[test]
+fn redraws_accumulate_subpixel_motion_and_keep_fast_drags_responsive() {
+    let mut p = pet();
+    let scale = 160.;
+    let last = p.drawing.placement();
+    let (lo, hi) = p.drawing.pose_bounds();
+    let center = (lo + hi) * 0.5;
+    p.drawing.turn(0.00001, center);
+    assert!(!p.drawing.moved_since(last, scale), "imperceptible wobble");
+    p.drawing.turn(0.01, center);
+    assert!(p.drawing.moved_since(last, scale), "spin in place");
+    p.drawing.turn(0., center);
+    for step in 1..=3 {
+        p.ride(Vec2::X * 0.1 / scale);
+        assert_eq!(p.drawing.moved_since(last, scale), step == 3);
+    }
+
+    let r = rig();
+    let from = grab_tie(&mut p) + Vec2::Y * 0.7;
+    p.moved(r, from, 0.2);
+    steps(&mut p, 10);
+    let mut shown = p.drawing.placement();
+    let mut redraws = 0;
+    let initial_frame = p.frame;
+    for i in 1..=120 {
+        let t = i as f32 / 120.;
+        let q = from + Vec2::X * (t * 1.5 - 0.75);
+        p.moved(r, q, 0.7 + t);
+        let previous = p.frame;
+        p.advance(r, 1. / 120., 0.7 + t);
+        p.stick();
+        if previous != p.frame || p.drawing.moved_since(shown, scale) {
+            shown = p.drawing.placement();
+            redraws += 1;
+        }
+    }
+    assert_eq!(p.frame - initial_frame, 20);
+    assert_eq!(redraws, 120);
+}

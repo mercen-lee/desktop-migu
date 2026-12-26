@@ -213,6 +213,18 @@ impl Kwin {
         self.shared.desk().cursor
     }
 
+    /// The output under KWin's latest global cursor position. This uses the
+    /// full output bounds sent in the initial snapshot, so it also works on
+    /// older KWin versions without Workspace.screenAt().
+    pub fn cursor_output(&self) -> Option<Output> {
+        let desk = self.shared.desk();
+        parse_output_at(&desk.windows, desk.cursor?)
+    }
+
+    pub fn output(&self, name: &str) -> Option<Output> {
+        parse_output(self.shared.desk().windows.as_ref()?, Some(name))
+    }
+
     pub fn snapshot_since(&self, output: &str, seen: Option<u64>) -> Option<(u64, Snapshot)> {
         let desk = self.shared.desk();
         desk.snapshot_since(output, seen)
@@ -294,6 +306,18 @@ fn parse_output(value: &Value, name: Option<&str>) -> Option<Output> {
     })
 }
 
+fn contains(rect: LogicalRect, point: Vec2) -> bool {
+    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+}
+
+fn parse_output_at(value: &Option<Value>, cursor: Vec2) -> Option<Output> {
+    let value = value.as_ref()?;
+    let output = value.get("outputs")?.as_array()?.iter().find(|output| {
+        parse_rect(output, "bounds").is_some_and(|bounds| contains(bounds, cursor))
+    })?;
+    parse_output(value, string(output, "name"))
+}
+
 /// KWin names windows by UUID. Half of its random bits tell them apart.
 fn parse_id(text: &str) -> Option<u64> {
     let digits: String = text
@@ -356,8 +380,10 @@ mod tests {
     fn desk() -> Value {
         json!({
             "outputs": [
-                { "name": "DP-1", "active": false, "scale": 1, "area": [1366, 0, 1920, 1080] },
-                { "name": "eDP-1", "active": true, "scale": 1.5, "area": [0, 30, 1366, 694] },
+                { "name": "DP-1", "active": false, "scale": 1,
+                  "area": [1366, 0, 1920, 1080], "bounds": [1366, 0, 1920, 1080] },
+                { "name": "eDP-1", "active": true, "scale": 1.5,
+                  "area": [0, 30, 1366, 694], "bounds": [0, 0, 1366, 768] },
             ],
             "windows": [
                 { "id": "{00000000-0000-0001-0000-000000000000}", "kind": "overlay",
@@ -383,6 +409,31 @@ mod tests {
         assert_eq!(output.origin, Vec2::new(0., 30.));
         assert_eq!((output.width, output.height), (1366., 694.));
         assert_eq!(output.scale, 1.5);
+    }
+
+    #[test]
+    fn kwin_cursor_follows_full_output_bounds_across_panels_and_scales() {
+        let mut state = Desk::default();
+        state.update_windows(desk());
+        state.cursor = Some(Vec2::new(600., 12.));
+        let output = parse_output_at(&state.windows, state.cursor.unwrap()).unwrap();
+        assert_eq!(output.name, "eDP-1");
+        assert_eq!(output.origin, Vec2::new(0., 30.));
+        assert_eq!(output.scale, 1.5);
+
+        state.cursor = Some(Vec2::new(1920., 400.));
+        assert_eq!(
+            parse_output_at(&state.windows, state.cursor.unwrap())
+                .unwrap()
+                .name,
+            "DP-1"
+        );
+        // A gap between displays has no target, so the held pet cannot jump.
+        let mut gap = desk();
+        gap["outputs"][0]["bounds"] = json!([1600, 0, 1686, 1080]);
+        state.update_windows(gap);
+        state.cursor = Some(Vec2::new(1500., 400.));
+        assert!(parse_output_at(&state.windows, state.cursor.unwrap()).is_none());
     }
 
     #[test]

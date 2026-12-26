@@ -155,6 +155,18 @@ impl Drawing {
     pub fn screen_point(&self, point: Vec2) -> Vec2 {
         self.pivot + self.rotation.rotate(point - self.pivot) + self.shift
     }
+    // A rigid transform moves no point more than the most displaced corner.
+    // Compare with the last presentation so small steps still accumulate.
+    pub fn placement(&self) -> [Vec2; 4] {
+        let (lo, hi) = self.bounds;
+        [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)].map(|p| self.screen_point(p))
+    }
+    pub fn moved_since(&self, shown: [Vec2; 4], scale: f32) -> bool {
+        self.placement()
+            .into_iter()
+            .zip(shown)
+            .any(|(now, old)| now.distance_squared(old) * scale * scale > 0.25 * 0.25)
+    }
     fn local_point(&self, point: Vec2) -> Vec2 {
         self.pivot
             + Vec2::new(self.rotation.x, -self.rotation.y).rotate(point - self.shift - self.pivot)
@@ -187,6 +199,16 @@ pub async fn adapter(
         })
         .await
 }
+
+/// EGL fallback for older X11 drivers and failed Vulkan window configuration.
+#[cfg(target_os = "linux")]
+pub fn gl_adapter(instance: &Instance, surface: &Surface<'_>) -> Option<Adapter> {
+    instance
+        .enumerate_adapters(Backends::GL)
+        .into_iter()
+        .find(|adapter| adapter.is_surface_supported(surface))
+}
+
 struct Tile {
     paint: TextureView,
     parts: TextureView,
@@ -278,6 +300,8 @@ pub struct Renderer {
     group: BindGroup,
     tile: Tile,
     prepared_pose: Option<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    uploads: util::StagingBelt,
     /// Draw at a lower resolution, where the processor does it all.
     pub frugal: bool,
     tile_layout: BindGroupLayout,
@@ -551,6 +575,8 @@ impl Renderer {
             group,
             tile,
             prepared_pose: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            uploads: util::StagingBelt::new(4096),
             frugal: false,
             tile_layout,
             seam_layout,
@@ -563,6 +589,12 @@ impl Renderer {
             indices,
             count: visible.len() as u32,
         }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn submit(&mut self, encoder: CommandEncoder) {
+        self.uploads.finish();
+        self.q.submit([encoder.finish()]);
+        self.uploads.recall();
     }
     pub fn paint(
         &mut self,
@@ -633,8 +665,29 @@ impl Renderer {
                 paper.a as f32,
             ],
         ];
-        self.q
-            .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data));
+        // Queue::write_buffer allocates new staging memory per native write.
+        // Reuse upload buffers even when a drag only moves the cached pose.
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut upload = |target: &Buffer, bytes: &[u8]| {
+            let size = BufferSize::new(bytes.len() as u64).unwrap();
+            self.uploads
+                .write_buffer(encoder, target, 0, size, &self.d)
+                .copy_from_slice(bytes);
+        };
+        #[cfg(target_arch = "wasm32")]
+        let upload = |target: &Buffer, bytes: &[u8]| self.q.write_buffer(target, 0, bytes);
+        upload(&self.uniforms, bytemuck::cast_slice(&data));
+        let decals = drawing.comics && !drawing.sprites.is_empty();
+        if decals {
+            let mut instances = [InstanceData::default(); CAPACITY];
+            for (target, sprite) in instances.iter_mut().zip(&drawing.sprites) {
+                *target = sprite.instance(view, drawing);
+            }
+            upload(
+                &self.stickers,
+                bytemuck::cast_slice(&instances[..drawing.sprites.len()]),
+            );
+        }
         let color = |view, clear| {
             Some(RenderPassColorAttachment {
                 view,
@@ -650,8 +703,7 @@ impl Renderer {
         // object-space paint and contours, including on high refresh displays.
         if self.prepared_pose != Some(drawing.revision) {
             self.prepared_pose = Some(drawing.revision);
-            self.q
-                .write_buffer(&self.positions, 0, bytemuck::cast_slice(&drawing.points));
+            upload(&self.positions, bytemuck::cast_slice(&drawing.points));
             {
                 let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                     label: Some("Flat fabric"),
@@ -709,14 +761,8 @@ impl Renderer {
             pass.set_bind_group(2, &self.tile.seam_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        if drawing.comics && !drawing.sprites.is_empty() {
-            let mut decals = [InstanceData::default(); CAPACITY];
+        if decals {
             let n = drawing.sprites.len();
-            for (target, sprite) in decals.iter_mut().zip(&drawing.sprites) {
-                *target = sprite.instance(view, drawing);
-            }
-            self.q
-                .write_buffer(&self.stickers, 0, bytemuck::cast_slice(&decals[..n]));
             pass.set_scissor_rect(0, 0, w, h);
             pass.set_pipeline(&self.doodles);
             pass.set_bind_group(0, &self.group, &[]);

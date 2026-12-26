@@ -328,6 +328,17 @@ pub struct Layer {
 
 impl Layer {
     pub fn new() -> Result<Self> {
+        Self::open(None)
+    }
+
+    /// Bind a new layer surface to this exact compositor output. KWin layer
+    /// surfaces cannot move after creation, so a carry across displays builds
+    /// a replacement with this constructor.
+    pub fn on_output(name: &str) -> Result<Self> {
+        Self::open(Some(name))
+    }
+
+    fn open(requested_output: Option<&str>) -> Result<Self> {
         let conn = Connection::connect_to_env().context("connect to the Wayland display")?;
         let mut queue = conn.new_event_queue::<State>();
         let qh = queue.handle();
@@ -374,18 +385,24 @@ impl Layer {
                 .iter()
                 .any(|o| o.name.as_deref() == Some(name))
         });
-        let preferred = compositor_ipc.focused_output();
+        let preferred = match requested_output {
+            Some(name) => compositor_ipc
+                .output(name)
+                .with_context(|| format!("output {name} is unavailable"))
+                .map(Some)?,
+            None => compositor_ipc.focused_output(),
+        };
         let chosen = preferred.as_ref().and_then(|preferred| {
             state
                 .outputs
                 .iter()
                 .position(|o| o.name.as_deref() == Some(preferred.name.as_str()))
         });
+        if chosen.is_none() && requested_output.is_some() {
+            bail!("requested compositor output is not bound to this Wayland connection");
+        }
         let (output_name, output_origin, scale) = match (&preferred, chosen) {
-            (Some(preferred), Some(_)) => {
-                (preferred.name.clone(), preferred.origin, preferred.scale)
-            }
-            (Some(preferred), None) => (preferred.name.clone(), preferred.origin, preferred.scale),
+            (Some(preferred), _) => (preferred.name.clone(), preferred.origin, preferred.scale),
             (None, Some(index)) => {
                 let output = &state.outputs[index];
                 (
@@ -714,6 +731,14 @@ impl Layer {
         self.output_global.is_some() && self.output_global == other.output_global
     }
 
+    /// The different KWin output currently under the global pointer. Gaps in
+    /// the desktop layout deliberately return None, keeping an active grip on
+    /// its current surface until it reaches another real display.
+    pub fn crossing(&self) -> Option<String> {
+        let target = self.compositor_ipc.cursor_output()?;
+        (target.name != self.output_name).then_some(target.name)
+    }
+
     fn output_scale(&self) -> Option<i32> {
         let output = self
             .state
@@ -792,17 +817,14 @@ impl Layer {
     }
 
     pub fn cursor(&self) -> Option<Vec2> {
-        if let Some(cursor) = self.global_cursor {
-            return Some(cursor);
+        let local = self
+            .pointer_pos
+            .filter(|_| self.pointer_inside || self.pointer_down);
+        // KWin's global sample arrives over D-Bus, behind local grab events.
+        if self.compositor_ipc.is_kwin() && local.is_some() {
+            return local;
         }
-        if let Some(cursor) = self.override_cursor {
-            return Some(cursor);
-        }
-        if self.pointer_inside || self.pointer_down {
-            self.pointer_pos
-        } else {
-            None
-        }
+        self.global_cursor.or(self.override_cursor).or(local)
     }
 
     pub fn button(&self) -> bool {
