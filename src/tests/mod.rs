@@ -130,6 +130,24 @@ fn publishing_reuses_vertices_and_keeps_display_effects() {
 }
 
 #[test]
+fn face_pipeline_covers_only_the_first_panel_in_both_outfits() {
+    let santa = Rig::for_christmas(true).unwrap();
+    for r in [rig(), &santa] {
+        let face = &r.parts[rig::FACE].indices;
+        let visible = r.visible_indices();
+        assert_eq!(face.start, 0);
+        assert_eq!(face.end % 3, 0);
+        assert!(!face.is_empty() && face.end < visible.len());
+        for (i, &vertex) in visible.iter().enumerate() {
+            assert_eq!(
+                i < face.end,
+                r.fabric[vertex as usize].part as usize == rig::FACE
+            );
+        }
+    }
+}
+
+#[test]
 fn triangle_lookup_preserves_vertex_order_in_both_outfits() {
     let santa = Rig::for_christmas(true).unwrap();
     for r in [rig(), &santa] {
