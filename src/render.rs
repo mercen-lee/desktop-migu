@@ -200,6 +200,15 @@ pub async fn adapter(
         .await
 }
 
+pub fn device_descriptor(adapter: &Adapter) -> DeviceDescriptor<'static> {
+    let mut descriptor = DeviceDescriptor::default();
+    // The default DX12 heaps leave most of a small overlay's reservation unused.
+    if cfg!(windows) && adapter.get_info().backend == Backend::Dx12 {
+        descriptor.memory_hints = MemoryHints::MemoryUsage;
+    }
+    descriptor
+}
+
 /// EGL fallback for older X11 drivers and failed Vulkan window configuration.
 #[cfg(target_os = "linux")]
 pub fn gl_adapter(instance: &Instance, surface: &Surface<'_>) -> Option<Adapter> {
@@ -296,6 +305,7 @@ pub fn pass<'a>(
 pub struct Renderer {
     pub d: Device,
     pub q: Queue,
+    prints: [TextureView; 2],
     uniforms: Buffer,
     group: BindGroup,
     tile: Tile,
@@ -321,6 +331,31 @@ pub struct Renderer {
 }
 impl Renderer {
     pub fn new(d: Device, q: Queue, rig: &Rig, format: TextureFormat) -> Self {
+        Self::build(d, q, rig, format, None)
+    }
+
+    /// Only immutable fabric can be shared. Match the final device after
+    /// any surface fallback, and the exact model after an outfit change.
+    pub fn for_window<'a>(
+        d: Device,
+        q: Queue,
+        rig: &Rig,
+        format: TextureFormat,
+        mut peers: impl Iterator<Item = (&'a Rig, &'a Self)>,
+    ) -> Self {
+        match peers.find(|(model, peer)| peer.d == d && std::ptr::eq(*model, rig)) {
+            Some((_, peer)) => Self::build(d, q, rig, format, Some(peer.prints.clone())),
+            None => Self::new(d, q, rig, format),
+        }
+    }
+
+    fn build(
+        d: Device,
+        q: Queue,
+        rig: &Rig,
+        format: TextureFormat,
+        prints: Option<[TextureView; 2]>,
+    ) -> Self {
         let buf = |usage, contents: &[u8]| {
             d.create_buffer_init(&util::BufferInitDescriptor {
                 label: None,
@@ -390,10 +425,8 @@ impl Renderer {
             min_filter: FilterMode::Linear,
             ..Default::default()
         });
-        let prints: Vec<_> = rig
-            .images
-            .iter()
-            .map(|p| {
+        let prints = prints.unwrap_or_else(|| {
+            rig.images.each_ref().map(|p| {
                 let t = d.create_texture_with_data(
                     &q,
                     &TextureDescriptor {
@@ -415,7 +448,7 @@ impl Renderer {
                 );
                 t.create_view(&Default::default())
             })
-            .collect();
+        });
         let mut entries = vec![
             BindGroupEntry {
                 binding: 0,
@@ -578,6 +611,7 @@ impl Renderer {
         Self {
             d,
             q,
+            prints,
             stickers,
             doodles,
             uniforms,
@@ -789,4 +823,40 @@ impl Renderer {
             pass.draw(0..6, 0..n as u32);
         }
     }
+}
+
+#[test]
+fn windows_keep_independent_poses_and_share_only_the_same_outfit() -> anyhow::Result<()> {
+    let rig = Rig::load()?;
+    let mut camera = crate::tests::capture::Camera::new(&rig, 320, 240, 1.)?;
+    let pet = crate::pet::Pet::new(&rig, 17, camera.view.limits());
+    let before = camera.frame(&pet.drawing)?;
+    let first = &camera.renderer;
+    let format = TextureFormat::Rgba8Unorm;
+    let santa = Rig::for_christmas(true)?;
+    let other = Renderer::for_window(
+        first.d.clone(),
+        first.q.clone(),
+        &santa,
+        format,
+        [(&rig, first)].into_iter(),
+    );
+    assert_ne!(other.prints, first.prints);
+
+    let next = Renderer::for_window(
+        first.d.clone(),
+        first.q.clone(),
+        &rig,
+        format,
+        [(&santa, &other), (&rig, first)].into_iter(),
+    );
+    assert_eq!(next.prints, first.prints);
+    assert_ne!(next.positions, first.positions);
+    assert_ne!(next.uniforms, first.uniforms);
+    assert_ne!(next.tile.paint, first.tile.paint);
+
+    // The first window may close while a sibling still draws the same outfit.
+    camera.renderer = next;
+    assert!(camera.frame(&pet.drawing)? == before);
+    Ok(())
 }

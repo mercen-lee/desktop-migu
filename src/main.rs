@@ -356,6 +356,10 @@ struct Stage {
     failed_output: Option<String>,
 }
 impl Stage {
+    fn graphics(&self) -> (&Rig, &Renderer) {
+        (&self.rig, &self.renderer)
+    }
+
     /// On the desktop, `lesson` is the ordinary window for the tutorial.
     /// Without a desktop, everything happens in `window`.
     async fn new(
@@ -424,7 +428,9 @@ impl Stage {
             } else {
                 adapter
             };
-            let (device, queue) = adapter.request_device(&Default::default()).await?;
+            let (device, queue) = adapter
+                .request_device(&render::device_descriptor(&adapter))
+                .await?;
             (adapter, device, queue)
         };
         let rig = match others.first() {
@@ -511,7 +517,13 @@ impl Stage {
             pet.brain.x = company::arrival(pet.brain.edge(), neighbors);
             pet.pose(&rig);
         }
-        let mut renderer = Renderer::new(device, queue, &rig, pane.config.format);
+        let mut renderer = Renderer::for_window(
+            device,
+            queue,
+            &rig,
+            pane.config.format,
+            others.iter().map(Stage::graphics),
+        );
         renderer.frugal = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
         #[cfg(windows)]
         if renderer.frugal {
@@ -1449,13 +1461,17 @@ impl App {
                 return;
             }
         };
-        for stage in &mut self.stages {
+        // Earlier windows now own the new prints for their respective devices.
+        for i in 0..self.stages.len() {
+            let (changed, rest) = self.stages.split_at_mut(i);
+            let stage = &mut rest[0];
             let renderer = &stage.renderer;
-            let mut next = Renderer::new(
+            let mut next = Renderer::for_window(
                 renderer.d.clone(),
                 renderer.q.clone(),
                 &rig,
                 stage.pane.config.format,
+                changed.iter().map(Stage::graphics),
             );
             next.frugal = renderer.frugal;
             stage.renderer = next;
