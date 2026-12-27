@@ -154,6 +154,53 @@ fn a_late_release_counts_once_and_cannot_start_a_chain() {
 }
 
 #[test]
+fn input_after_the_deadline_preserves_the_previous_pets_observation() {
+    for same in [true, false] {
+        for late in [Duration::ZERO, Duration::from_millis(1)] {
+            let mut s = Session::default();
+            let mut a = member(&mut s);
+            let mut b = member(&mut s);
+            tap(&mut a);
+            frames(&mut a, 10 + 159);
+            let deadline = s.cursor.borrow().guard.unwrap();
+            assert!(matches!(s.cursor.borrow().turn, Turn::Watching(_)));
+            let now = deadline + late;
+            habits(&mut a).clock = Some(now);
+            habits(&mut b).clock = Some(now);
+            habits(&mut b).presented(0, Rest);
+            tap(if same { &mut a } else { &mut b });
+            for _ in 0..12 {
+                frames(&mut a, 1);
+                frames(&mut b, 1);
+            }
+            assert_eq!(habits(&mut a).model.outcomes(), (0, 1));
+            assert_eq!(habits(&mut b).model.outcomes(), (0, 0));
+            assert!(matches!(s.cursor.borrow().turn, Turn::Watching(_)));
+            let next = if same { &mut a } else { &mut b };
+            frames(next, 160);
+            assert_eq!(habits(next).model.outcomes(), (0, if same { 2 } else { 1 }));
+        }
+    }
+}
+
+#[test]
+fn another_window_cannot_confirm_a_stale_observation() {
+    let mut s = Session::default();
+    let [mut a, mut b] = [(); 2].map(|_| member(&mut s));
+    tap(&mut a);
+    frames(&mut a, 10 + 159);
+    let deadline = s.cursor.borrow().guard.unwrap();
+    habits(&mut b).clock = Some(deadline);
+    habits(&mut b).presented(0, Rest);
+    tap(&mut b);
+    habits(&mut a).clock = Some(deadline + FRAME_GAP);
+    frames(&mut a, 1);
+    assert_eq!(habits(&mut a).model.outcomes(), (0, 0));
+    frames(&mut b, 180);
+    assert_eq!(habits(&mut b).model.outcomes(), (0, 1));
+}
+
+#[test]
 fn missing_or_stale_frames_cannot_start_a_lesson() {
     let mut s = Session::default();
     let mut b = member(&mut s);

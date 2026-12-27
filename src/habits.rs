@@ -61,6 +61,9 @@ struct Cursor {
     owner: u64,
     turn: Turn,
     guard: Option<Instant>,
+    // A different window can start a turn before the owner submits its
+    // next frame. Only that owner can confirm uninterrupted visibility.
+    expired: Option<(u64, Sample)>,
 }
 
 #[derive(Default)]
@@ -123,6 +126,13 @@ impl Habits {
                 (Turn::Watching(sample), true) => Turn::Answering(sample),
                 (_, true) | (Turn::PendingFrame { .. }, _) => Turn::Skip,
                 _ => {
+                    if let Turn::Watching(sample) = c.turn {
+                        if c.owner == self.id {
+                            self.model.observe(sample, false);
+                        } else {
+                            c.expired = Some((c.owner, sample));
+                        }
+                    }
                     c.owner = 0;
                     c.guard = None;
                     Turn::Free
@@ -228,6 +238,9 @@ impl Habits {
 
     pub(crate) fn cancel(&mut self) {
         let mut c = self.cursor.borrow_mut();
+        if c.expired.is_some_and(|(id, _)| id == self.id) {
+            c.expired = None;
+        }
         let input = self.input.take();
         if input.is_some() {
             c.active -= 1;
@@ -273,6 +286,12 @@ impl Habits {
         }
         self.last = Some(now);
         let mut c = self.cursor.borrow_mut();
+        if let Some((owner, sample)) = c.expired
+            && owner == self.id
+        {
+            c.expired = None;
+            self.model.observe(sample, false);
+        }
         if c.owner != self.id || c.active != 0 {
             return;
         }
