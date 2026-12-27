@@ -362,6 +362,20 @@ impl Pet {
         self.publish();
         self.effects.reposition(&self.brain, r, &mut self.drawing);
     }
+    // A redraw can still show the previous cel after a fresh input.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn presented(&mut self) {
+        let b = &mut self.brain;
+        if let Some(h) = &mut b.habits
+            && self
+                .cel
+                .as_ref()
+                .is_some_and(|(serial, _)| *serial == b.serial)
+        {
+            h.presented(b.serial, b.act);
+        }
+    }
+
     fn publish(&mut self) {
         self.drawing.copy_pose(&self.live);
         self.published_turn = self.posed_turn;

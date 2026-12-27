@@ -15,6 +15,7 @@ mod effects;
 mod foley;
 mod gesture;
 mod guide;
+mod habits;
 mod instance;
 mod ledges;
 mod lesson;
@@ -1053,6 +1054,9 @@ impl Stage {
         self.follow_layer(now);
         let mut slide = self.update_windows(now)?;
         if self.fullscreen() {
+            if let Some(h) = &mut self.pet.brain.habits {
+                h.hide();
+            }
             if self.pane.is_layer() {
                 self.draw()?;
             }
@@ -1154,6 +1158,9 @@ impl Stage {
         }
         self.renderer.submit(enc);
         frame.present();
+        if self.tutorial.is_none() && self.leaving.is_none() {
+            self.pet.presented();
+        }
         self.shown = self.pet.drawing.placement();
         // The old window is behind the new one by now. Skip a frame rather
         // than wait if the system has already put it away.
@@ -1260,6 +1267,9 @@ impl Stage {
                 self.last = Instant::now();
                 self.next = self.last;
                 if hide {
+                    if let Some(h) = &mut self.pet.brain.habits {
+                        h.hide();
+                    }
                     self.touch.cancel(&mut self.pet, now);
                 }
             }
@@ -1412,6 +1422,7 @@ fn stage(
 }
 struct App {
     stages: Vec<Stage>,
+    habits: Option<habits::Session>,
     santa: Option<bool>,
     next_calendar_check: Instant,
     // Also carry the group across a Wayland restart after losing an output.
@@ -1577,7 +1588,7 @@ impl App {
                 unsafe { app.setApplicationIconImage(Some(&icon)) };
             }
         }
-        let stage = pollster::block_on(Stage::new(
+        let mut stage = pollster::block_on(Stage::new(
             window.map(Arc::new),
             desktop,
             lesson.map(Arc::new),
@@ -1586,6 +1597,7 @@ impl App {
             tutorial.then(Language::system),
             &self.stages,
         ))?;
+        stage.pet.brain.habits = self.habits.as_mut().map(habits::Session::join);
         self.stages.push(stage);
         self.company.changed(self.stages.len(), Instant::now());
         Ok(())
@@ -1879,6 +1891,9 @@ fn main() -> Result<()> {
     }
     let mut app = App {
         stages: Vec::new(),
+        habits: std::env::args_os()
+            .any(|s| s == "--play-habits")
+            .then(habits::Session::default),
         santa: settings.santa_for(calendar::christmas_year()),
         next_calendar_check: Instant::now(),
         launch_count: update::launch_count(),

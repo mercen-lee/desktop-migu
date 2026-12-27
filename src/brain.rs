@@ -8,6 +8,15 @@ use crate::{
 use glam::Vec2;
 use std::f32::consts::{PI, TAU};
 
+pub const RANDOM_STEPS: f32 = (1 << 24) as f32;
+
+fn roll(rng: &mut u64) -> f32 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    (*rng >> 40) as f32 / RANDOM_STEPS
+}
+
 pub const FPS: f32 = crate::timing::FPS as f32;
 const PALM_HEIGHT: f32 = 0.965;
 pub const DT: f32 = 1. / FPS;
@@ -138,6 +147,8 @@ pub struct Rebound {
     pub side: f32,
 }
 pub struct Brain {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub habits: Option<Box<crate::habits::Habits>>,
     pub act: Action,
     pub t: f32,
     pub serial: u64,
@@ -211,6 +222,8 @@ pub struct Brain {
 impl Brain {
     pub fn new(seed: u64, limits: Vec2) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            habits: None,
             act: Rest,
             t: 0.,
             serial: 0,
@@ -283,10 +296,7 @@ impl Brain {
         }
     }
     fn random(&mut self) -> f32 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        (self.rng >> 40) as f32 / 16777216.
+        roll(&mut self.rng)
     }
     pub fn edge(&self) -> f32 {
         (self.limits.x - 0.91).max(0.15)
@@ -420,8 +430,11 @@ impl Brain {
             (pointer - Vec2::new(self.x, self.floor() + 1.08)).length() < 1.4
                 && self.clock < self.horizon + 0.5
         });
+        self.at_rest() && self.clock >= 0.5 && !nearby_active_pointer
+    }
+
+    fn at_rest(&self) -> bool {
         matches!(self.act, Rest | Stand | Watch)
-            && self.clock >= 0.5
             && !self.manual
             && !self.attentive
             && !self.settled
@@ -430,7 +443,6 @@ impl Brain {
             && !self.chase_active
             && self.spin.dizzy <= 0.
             && (self.y - self.floor()).abs() < 0.01
-            && !nearby_active_pointer
             && self.mood.fatigue < 0.8
             && self.mood.irritation < 0.45
     }
@@ -474,6 +486,10 @@ impl Brain {
             self.spin.clear_dizziness();
         }
         let old = self.act;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(h) = &mut self.habits {
+            h.transition(old, next, self.t);
+        }
         // Grabbing detaches the feet. Only a throw from a window keeps
         // access to the other windows' sides until the next landing.
         self.carried_from = match (old, next) {
@@ -666,6 +682,12 @@ impl Brain {
     }
     pub fn respond(&mut self, action: Intent) {
         use Intent as I;
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(action, I::Cancel | I::Shake(_))
+            && let Some(h) = &mut self.habits
+        {
+            h.cancel();
+        }
         match action {
             // Only the repeated pointer shake in Gesture can start a pursuit.
             I::Call
@@ -673,6 +695,10 @@ impl Brain {
                     && !self.act.direct()
                     && !matches!(self.act, Drop | Fix | Stamp | Sulk | Trip | Bump) =>
             {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(h) = &mut self.habits {
+                    h.call();
+                }
                 self.efforts = 0;
                 self.chase_active = true;
                 self.chase_until = self.clock + 11.;
@@ -698,6 +724,12 @@ impl Brain {
                 self.pat_until = self.clock + 0.62;
                 self.pokes = 0;
                 if self.act != Pat {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if !matches!(self.act, Stamp | Sulk | Cry | Hop)
+                        && let Some(h) = &mut self.habits
+                    {
+                        h.pat();
+                    }
                     self.enter(Pat);
                 }
             }
@@ -873,6 +905,10 @@ impl Brain {
                 dart < 0.
             })
             .map_or(Rest, |x| x.0);
+        self.start_idle(action);
+    }
+
+    fn start_idle(&mut self, action: Action) {
         self.previous.rotate_right(1);
         self.previous[0] = action;
         self.side = if self.random() > 0.5 { 1. } else { -1. };
@@ -1153,6 +1189,12 @@ impl Brain {
         }
     }
     pub fn tick(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.act == Hang
+            && let Some(h) = &mut self.habits
+        {
+            h.lean(self.sway);
+        }
         self.t += DT;
         self.clock += DT;
         let t = self.t;
@@ -1317,6 +1359,15 @@ impl Brain {
                 }
             }
             _ => {}
+        }
+        // Let joy, pokes and landings finish. Take just one recovery
+        // decision and let go() handle sitting down or getting up.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(h) = &self.habits
+            && self.at_rest()
+            && let Some(action) = h.choose(self.serial + 1, || roll(&mut self.rng))
+        {
+            self.start_idle(action);
         }
         self.x = self.x.clamp(-self.limits.x, self.limits.x);
         if self.act == Hop && !self.ledges.is_empty() {

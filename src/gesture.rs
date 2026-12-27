@@ -8,6 +8,29 @@ use crate::{
 use glam::Vec2;
 
 pub const SHAKE_SPEED: f32 = 3.15;
+pub const PATTED: f32 = 0.45;
+
+// Half swings in each direction. A gentle wave of the mouse reaches this
+// lean well before it is rough enough to annoy her.
+const SWINGS: u8 = 4;
+const LEAN: f32 = 0.10;
+
+#[derive(Default)]
+pub struct SwingProgress {
+    side: f32,
+    turns: u8,
+}
+impl SwingProgress {
+    pub fn sample(&mut self, sway: f32) {
+        if sway.abs() > LEAN && sway.signum() != self.side && !self.complete() {
+            self.side = sway.signum();
+            self.turns += 1;
+        }
+    }
+    pub fn complete(&self) -> bool {
+        self.turns >= SWINGS
+    }
+}
 
 #[derive(PartialEq, Copy, Clone, Debug)]
 enum Mode {
@@ -161,6 +184,12 @@ impl Gesture {
     }
 
     pub fn cancel(&mut self, b: &mut Brain) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.down.is_some()
+            && let Some(h) = &mut b.habits
+        {
+            h.cancel();
+        }
         *self = Self {
             calls_disabled: self.calls_disabled,
             ..Default::default()
@@ -189,6 +218,12 @@ impl Gesture {
             b.respond(Intent::Release(Vec2::ZERO));
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if hit.is_some()
+            && let Some(h) = &mut b.habits
+        {
+            h.press();
+        }
         self.down = hit.map(|hit| Contact {
             hit,
             origin: hit.pos.truncate(),
@@ -207,6 +242,10 @@ impl Gesture {
             } else {
                 let age = self.last.map_or(1., |(_, last)| t - last);
                 b.respond(Intent::Release(self.v * (1. - age * 10.).clamp(0., 1.)));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(h) = &mut b.habits {
+                h.release();
             }
         }
     }
