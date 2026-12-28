@@ -146,6 +146,8 @@ impl RelativeSwing {
 
 #[derive(Default)]
 pub struct Gesture {
+    #[cfg(not(target_arch = "wasm32"))]
+    touching: bool,
     calls_disabled: bool,
     relative: RelativeSwing,
     down: Option<Contact>,
@@ -154,6 +156,8 @@ pub struct Gesture {
     swing: Swing,
     pat_length: f32,
     pat_start: f32,
+    #[cfg(not(target_arch = "wasm32"))]
+    pat_motion_since: f32,
     pat_last: f32,
     shaking: Swing,
     last_call: f32,
@@ -184,17 +188,16 @@ impl Gesture {
     }
 
     pub fn cancel(&mut self, b: &mut Brain) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.down.is_some()
-            && let Some(h) = &mut b.habits
-        {
-            h.cancel();
-        }
         *self = Self {
             calls_disabled: self.calls_disabled,
             ..Default::default()
         };
         b.lost_pointer();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn touch_started(&mut self) {
+        self.touching = true;
     }
     pub fn relocate(&mut self, by: Vec2) {
         self.reset_strokes();
@@ -215,11 +218,12 @@ impl Gesture {
     pub fn press(&mut self, t: f32, b: &mut Brain, hit: Option<Hit>, radius: f32) {
         self.reset_strokes();
         if b.act == Action::Hang {
-            b.respond(Intent::Release(Vec2::ZERO));
+            b.respond_to_pointer(Intent::Release(Vec2::ZERO), false);
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if hit.is_some()
+        if (hit.is_some() || self.touching)
+            && self.down.is_none()
             && let Some(h) = &mut b.habits
         {
             h.press();
@@ -238,15 +242,18 @@ impl Gesture {
         self.reset_strokes();
         if let Some(c) = self.down.take() {
             if c.mode == Mode::Pending {
-                b.respond(Intent::Poke(c.hit));
+                b.respond_to_pointer(Intent::Poke(c.hit), true);
             } else {
                 let age = self.last.map_or(1., |(_, last)| t - last);
-                b.respond(Intent::Release(self.v * (1. - age * 10.).clamp(0., 1.)));
+                b.respond_to_pointer(
+                    Intent::Release(self.v * (1. - age * 10.).clamp(0., 1.)),
+                    true,
+                );
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(h) = &mut b.habits {
-                h.release();
-            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(h) = &mut b.habits {
+            h.release_contact();
         }
     }
     // A one-way stroke ending on the crown can be shorter than the
@@ -261,11 +268,11 @@ impl Gesture {
         if crown(c.hit) && (p.x - c.origin.x).abs() > 0.070 && (releasing || t - last > 0.14) {
             if b.settled {
                 c.mode = Mode::Pat;
-                b.respond(Intent::Pat);
+                b.respond_to_pointer(Intent::Pat, true);
                 return None;
             }
             c.mode = Mode::Hold;
-            b.respond(Intent::Grab(c.hit));
+            b.respond_to_pointer(Intent::Grab(c.hit), true);
             return Some(p);
         }
         if !releasing && hair(c.hit.part) && c.peak.abs() < 0.028 && t - c.at > 0.32 {
@@ -294,6 +301,10 @@ impl Gesture {
     /// call gesture and chase, but never hovers or pats her body because its
     /// position is approximate and not delivered by the compositor.
     pub fn moved_remote(&mut self, p: Vec2, delta: Vec2, t: f32, b: &mut Brain) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(habits) = &mut b.habits {
+            habits.uncertain_pointer();
+        }
         self.track(p, t, b);
         self.swing = Swing::default();
         if !self.mouse_shake_calls()
@@ -309,6 +320,8 @@ impl Gesture {
     }
 
     pub fn moved(&mut self, p: Vec2, t: f32, b: &mut Brain, r: &Rig, drawing: &Drawing) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let previous_motion = self.last.map_or(t, |(_, previous)| previous);
         self.relative = RelativeSwing::default();
         let d = self.track(p, t, b);
         if let Some(c) = &mut self.down {
@@ -388,7 +401,7 @@ impl Gesture {
             if before != c.mode {
                 match c.mode {
                     Mode::Tug => b.respond(Intent::Tug(c.hit)),
-                    Mode::Hold => b.respond(Intent::Grab(c.hit)),
+                    Mode::Hold => b.respond_to_pointer(Intent::Grab(c.hit), true),
                     _ => {}
                 }
             }
@@ -402,7 +415,7 @@ impl Gesture {
                 Mode::Pat
                     if !b.settled || drawing.pick_near(r, p, c.radius.max(0.05)).is_some() =>
                 {
-                    b.respond(Intent::Pat)
+                    b.respond_to_pointer(Intent::Pat, true)
                 }
                 Mode::Press => b.respond(Intent::Press(c.hit, (-delta.y / 0.37).max(0.18))),
                 _ => {}
@@ -427,20 +440,49 @@ impl Gesture {
                 }
                 self.pat_last = t;
                 if self.v.length() < 2.2 && d.x.abs() > d.y.abs() * 1.3 {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.pat_length == 0. {
+                        // The first delta also depends on its previous sample.
+                        self.pat_motion_since = previous_motion;
+                    }
                     self.pat_length += d.length();
                     if self.pat_length > 0.18 && t - self.pat_start > 0.16 {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.respond_to_motion(
+                            b,
+                            Intent::Pat,
+                            self.pat_start.min(self.pat_motion_since),
+                        );
+                        #[cfg(target_arch = "wasm32")]
                         b.respond(Intent::Pat);
                         self.pat_length = 0.;
                         self.pat_start = t;
                     }
                 }
             }
-        } else if self.mouse_shake_calls()
-            && (self.last_call == 0. || t - self.last_call > 1.2)
-            && self.swing.push(p, t, None)
-        {
-            b.respond(Intent::Call);
-            self.last_call = t;
+        } else if self.mouse_shake_calls() && (self.last_call == 0. || t - self.last_call > 1.2) {
+            // A recognized call clears the samples that started it.
+            #[cfg(not(target_arch = "wasm32"))]
+            let since = self.swing.since;
+            if self.swing.push(p, t, None) {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.respond_to_motion(b, Intent::Call, since);
+                #[cfg(target_arch = "wasm32")]
+                b.respond(Intent::Call);
+                self.last_call = t;
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn respond_to_motion(&self, b: &mut Brain, action: Intent, started: f32) {
+        let touch_pat = self.touching && matches!(action, Intent::Pat);
+        let solo_mouse =
+            !self.touching && b.habits.as_ref().is_some_and(|h| h.was_solo_at(started));
+        if touch_pat || solo_mouse {
+            b.respond_to_pointer(action, touch_pat);
+        } else {
+            b.respond(action);
         }
     }
 }

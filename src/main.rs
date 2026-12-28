@@ -332,6 +332,7 @@ struct Stage {
     adapter: wgpu::Adapter,
     rig: Rc<Rig>,
     pet: Pet,
+    habits_seed: u64,
     touch: touch::TouchInput,
     // When the mouse was last heard of.
     seen: f32,
@@ -498,11 +499,8 @@ impl Stage {
             settings.zoom()
         };
         let (view, limits) = stage(&pane, desktop.as_ref(), waiting.as_ref(), zoom);
-        let mut pet = Pet::new(
-            &rig,
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64,
-            limits,
-        );
+        let seed = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+        let mut pet = Pet::new(&rig, seed, limits);
         pet.set_mouse_shake_calls(settings.mouse_shake_calls);
         if let Some(home) = &desktop {
             let neighbors = others.iter().filter_map(|peer| {
@@ -534,6 +532,8 @@ impl Stage {
             adapter,
             rig,
             pet,
+            // Bring a varying time bit into the low bit on coarse clocks.
+            habits_seed: seed.rotate_right(8),
             touch: Default::default(),
             seen: 0.,
             start,
@@ -553,6 +553,20 @@ impl Stage {
             #[cfg(target_os = "linux")]
             failed_output: None,
         })
+    }
+    fn start_habits(&mut self, solo: bool) {
+        // A contact begun in the lesson can stay down through the handover.
+        if self.pet.brain.habits.is_none()
+            && !self.hidden
+            && self.tutorial.is_none()
+            && self.leaving.is_none()
+            && !self.pet.pointer.is_down()
+            && self.touch.accepts_mouse(self.start.elapsed().as_secs_f32())
+        {
+            let mut habits = habits::Habits::new(self.habits_seed);
+            habits.set_solo(solo, self.start.elapsed().as_secs_f32());
+            self.pet.brain.habits = Some(Box::new(habits));
+        }
     }
     fn resize(&mut self) {
         if !self.pane.resize(&self.renderer.d) {
@@ -1055,7 +1069,7 @@ impl Stage {
         let mut slide = self.update_windows(now)?;
         if self.fullscreen() {
             if let Some(h) = &mut self.pet.brain.habits {
-                h.hide();
+                h.cancel();
             }
             if self.pane.is_layer() {
                 self.draw()?;
@@ -1158,9 +1172,6 @@ impl Stage {
         }
         self.renderer.submit(enc);
         frame.present();
-        if self.tutorial.is_none() && self.leaving.is_none() {
-            self.pet.presented();
-        }
         self.shown = self.pet.drawing.placement();
         // The old window is behind the new one by now. Skip a frame rather
         // than wait if the system has already put it away.
@@ -1262,14 +1273,15 @@ impl Stage {
             }
             WindowEvent::Resized(_) => self.resize(),
             WindowEvent::Occluded(hide) => {
+                let changed = self.hidden != hide;
                 self.hidden = hide;
                 self.sync_audio();
                 self.last = Instant::now();
                 self.next = self.last;
+                if changed && let Some(habits) = &mut self.pet.brain.habits {
+                    habits.set_occluded(hide, now);
+                }
                 if hide {
-                    if let Some(h) = &mut self.pet.brain.habits {
-                        h.hide();
-                    }
                     self.touch.cancel(&mut self.pet, now);
                 }
             }
@@ -1422,7 +1434,7 @@ fn stage(
 }
 struct App {
     stages: Vec<Stage>,
-    habits: Option<habits::Session>,
+    play_habits: bool,
     santa: Option<bool>,
     next_calendar_check: Instant,
     // Also carry the group across a Wayland restart after losing an output.
@@ -1597,9 +1609,14 @@ impl App {
             tutorial.then(Language::system),
             &self.stages,
         ))?;
-        stage.pet.brain.habits = self.habits.as_mut().map(habits::Session::join);
+        if self.play_habits
+            && let [other] = self.stages.as_slice()
+        {
+            // The low bit gives a lone pet's new companion the opposite taste.
+            stage.habits_seed = (stage.habits_seed & !1) | ((other.habits_seed ^ 1) & 1);
+        }
         self.stages.push(stage);
-        self.company.changed(self.stages.len(), Instant::now());
+        self.stage_count_changed();
         Ok(())
     }
 
@@ -1627,7 +1644,22 @@ impl App {
         {
             desktop.become_pet();
         }
-        self.company.changed(self.stages.len(), Instant::now());
+        self.stage_count_changed();
+    }
+
+    fn stage_count_changed(&mut self) {
+        let count = self.stages.len();
+        self.company.changed(count, Instant::now());
+        if self.play_habits {
+            let solo = count == 1;
+            for stage in &mut self.stages {
+                if let Some(habits) = &mut stage.pet.brain.habits {
+                    habits.set_solo(solo, stage.start.elapsed().as_secs_f32());
+                } else {
+                    stage.start_habits(solo);
+                }
+            }
+        }
     }
 }
 impl ApplicationHandler<Command> for App {
@@ -1810,6 +1842,7 @@ impl ApplicationHandler<Command> for App {
         } else {
             0
         };
+        let solo = self.stages.len() == 1;
         for index in (first..self.stages.len()).chain(0..first) {
             let s = &mut self.stages[index];
             if now >= s.next {
@@ -1827,6 +1860,9 @@ impl ApplicationHandler<Command> for App {
                     }
                     return;
                 }
+            }
+            if self.play_habits {
+                s.start_habits(solo);
             }
             if !s.hidden || s.desktop.is_some() {
                 wake = wake.min(s.next);
@@ -1891,9 +1927,7 @@ fn main() -> Result<()> {
     }
     let mut app = App {
         stages: Vec::new(),
-        habits: std::env::args_os()
-            .any(|s| s == "--play-habits")
-            .then(habits::Session::default),
+        play_habits: std::env::args_os().any(|s| s == "--play-habits"),
         santa: settings.santa_for(calendar::christmas_year()),
         next_calendar_check: Instant::now(),
         launch_count: update::launch_count(),
