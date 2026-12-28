@@ -4,7 +4,7 @@ use crate::{
     gesture::{PATTED, SwingProgress},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -49,7 +49,18 @@ enum Turn {
     },
     Watching(Sample),
     Answering(Sample),
+    // Provisional while another pet is still chasing and might catch.
     Answered(Sample),
+}
+
+type Outcome = (Sample, bool);
+// Identifies the owner and carries an outcome until its next visible frame.
+type Recipient = Rc<Cell<Option<Outcome>>>;
+
+fn record(model: &mut Model, outcome: Option<Outcome>) {
+    if let Some((sample, followed)) = outcome {
+        model.observe(sample, followed);
+    }
 }
 
 #[derive(Default)]
@@ -57,23 +68,47 @@ struct Cursor {
     active: usize,
     call: bool,
     caught: bool,
-    // Zero while the recipient is unknown. Never used as model input.
-    owner: u64,
+    owner: Option<Recipient>,
     turn: Turn,
     guard: Option<Instant>,
-    // A different window can start a turn before the owner submits its
-    // next frame. Only that owner can confirm uninterrupted visibility.
-    expired: Option<(u64, Sample)>,
+}
+
+impl Cursor {
+    fn owns(&self, recipient: &Recipient) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| Rc::ptr_eq(owner, recipient))
+    }
+
+    fn settle(&mut self, now: Instant, recipient: &Recipient) -> Option<Outcome> {
+        if self.active != 0 {
+            return None;
+        }
+        let outcome = match self.turn {
+            Turn::Watching(sample) if self.guard.is_some_and(|end| now >= end) => (sample, false),
+            Turn::Answered(sample) => (sample, true),
+            _ => return None,
+        };
+        let owner = self.owner.as_ref()?;
+        self.turn = Turn::Free;
+        if Rc::ptr_eq(owner, recipient) {
+            Some(outcome)
+        } else {
+            // Another observation requires a frame from the owner first.
+            debug_assert!(owner.get().is_none());
+            owner.set(Some(outcome));
+            None
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Session {
     cursor: Rc<RefCell<Cursor>>,
-    next: u64,
 }
 
 pub(crate) struct Habits {
-    id: u64,
+    recipient: Recipient,
     cursor: Rc<RefCell<Cursor>>,
     input: Option<Input>,
     last: Option<Instant>,
@@ -84,9 +119,8 @@ pub(crate) struct Habits {
 
 impl Session {
     pub(crate) fn join(&mut self) -> Box<Habits> {
-        self.next += 1;
         Box::new(Habits {
-            id: self.next,
+            recipient: Recipient::default(),
             cursor: self.cursor.clone(),
             input: None,
             last: None,
@@ -117,6 +151,7 @@ impl Habits {
             return;
         }
         let mut c = self.cursor.borrow_mut();
+        record(&mut self.model, c.settle(now, &self.recipient));
         let call = matches!(input, Input::Chasing);
         if c.active == 0 {
             c.call = call;
@@ -126,14 +161,7 @@ impl Habits {
                 (Turn::Watching(sample), true) => Turn::Answering(sample),
                 (_, true) | (Turn::PendingFrame { .. }, _) => Turn::Skip,
                 _ => {
-                    if let Turn::Watching(sample) = c.turn {
-                        if c.owner == self.id {
-                            self.model.observe(sample, false);
-                        } else {
-                            c.expired = Some((c.owner, sample));
-                        }
-                    }
-                    c.owner = 0;
+                    c.owner = None;
                     c.guard = None;
                     Turn::Free
                 }
@@ -183,28 +211,20 @@ impl Habits {
         }
         c.turn = match (c.turn, game.filter(|_| self.visible(now))) {
             (Turn::Free, Some(game)) => {
-                c.owner = self.id;
+                c.owner = Some(self.recipient.clone());
                 Turn::Ready(game, now)
             }
-            (Turn::Answering(sample), Some(_)) if c.owner == self.id => {
-                if c.active > 0 {
-                    Turn::Answered(sample)
-                } else {
-                    self.model.observe(sample, true);
-                    Turn::Free
-                }
-            }
+            (Turn::Answering(sample), Some(_)) if c.owns(&self.recipient) => Turn::Answered(sample),
             _ => Turn::Skip,
         };
+        record(&mut self.model, c.settle(now, &self.recipient));
     }
 
     pub(crate) fn transition(&mut self, from: Action, to: Action, elapsed: f32) {
         use Input::*;
-        if matches!(to, Bump | Stamp | Sulk | Cry | Brush | Fix) {
-            self.cancel();
-            return;
-        }
         match (&self.input, from, to) {
+            (None, Run | Skip, Bump) => {}
+            (_, _, Bump | Stamp | Sulk | Cry | Brush | Fix) => self.cancel(),
             (Some(Pressed), _, Hold) => self.input = Some(Lifting),
             (Some(Pressed), _, Poke) => self.input = Some(Tapping),
             (_, _, Hold | Poke) => self.cancel(),
@@ -238,20 +258,18 @@ impl Habits {
 
     pub(crate) fn cancel(&mut self) {
         let mut c = self.cursor.borrow_mut();
-        if c.expired.is_some_and(|(id, _)| id == self.id) {
-            c.expired = None;
-        }
         let input = self.input.take();
         if input.is_some() {
             c.active -= 1;
         }
-        if c.owner == self.id || input.is_some_and(|i| !matches!(i, Input::Chasing)) {
+        if c.owns(&self.recipient) || input.is_some_and(|i| !matches!(i, Input::Chasing)) {
             c.turn = Turn::Skip;
         }
     }
 
     pub(crate) fn hide(&mut self) {
         self.cancel();
+        self.recipient.set(None);
         self.last = None;
     }
 
@@ -260,7 +278,7 @@ impl Habits {
         let Turn::Ready(game, end) = c.turn else {
             return None;
         };
-        if c.owner != self.id || c.active > 0 {
+        if !c.owns(&self.recipient) || c.active > 0 {
             return None;
         }
         let now = self.now();
@@ -282,56 +300,42 @@ impl Habits {
     pub(crate) fn presented(&mut self, serial: u64, action: Action) {
         let now = self.now();
         if !self.visible(now) {
-            self.cancel();
+            self.hide();
         }
         self.last = Some(now);
+        record(&mut self.model, self.recipient.take());
         let mut c = self.cursor.borrow_mut();
-        if let Some((owner, sample)) = c.expired
-            && owner == self.id
-        {
-            c.expired = None;
-            self.model.observe(sample, false);
-        }
-        if c.owner != self.id || c.active != 0 {
+        if !c.owns(&self.recipient) || c.active != 0 {
             return;
         }
-        match c.turn {
-            Turn::PendingFrame {
-                serial: expected,
-                action: target,
-                probe,
-            } => {
-                if serial != expected
-                    || !matches!(
-                        (target, action),
-                        (Stand, Stand | Rise) | (Watch, Watch | Sit)
-                    )
-                {
-                    c.turn = Turn::Skip;
-                    return;
-                }
+        record(&mut self.model, c.settle(now, &self.recipient));
+        if let Turn::PendingFrame {
+            serial: expected,
+            action: target,
+            probe,
+        } = c.turn
+        {
+            if serial == expected
+                && matches!(
+                    (target, action),
+                    (Stand, Stand | Rise) | (Watch, Watch | Sit)
+                )
+            {
                 c.guard = Some(now + FOLLOW);
                 c.turn = probe.map_or(Turn::Skip, Turn::Watching);
+            } else {
+                c.turn = Turn::Skip;
             }
-            Turn::Watching(sample) if c.guard.is_some_and(|until| now >= until) => {
-                self.model.observe(sample, false);
-                c.turn = Turn::Free;
-            }
-            Turn::Answered(sample) => {
-                self.model.observe(sample, true);
-                c.turn = Turn::Free;
-            }
-            _ => {}
         }
     }
 }
 
 impl std::ops::Drop for Habits {
     fn drop(&mut self) {
-        self.cancel();
+        self.hide();
         let mut c = self.cursor.borrow_mut();
-        if c.owner == self.id {
-            c.owner = 0;
+        if c.owns(&self.recipient) {
+            c.owner = None;
             c.guard = None;
         }
     }

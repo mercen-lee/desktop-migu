@@ -96,7 +96,11 @@ fn each_first_gesture_finishes_its_animation_before_the_choice() {
 }
 
 fn member(session: &mut Session) -> Brain {
-    let mut b = Brain::new(12345, Vec2::new(9., 6.));
+    member_with_seed(session, 12345)
+}
+
+fn member_with_seed(session: &mut Session, seed: u64) -> Brain {
+    let mut b = Brain::new(seed, Vec2::new(9., 6.));
     b.habits = Some(session.join());
     let h = habits(&mut b);
     h.clock = Some(Instant::now());
@@ -118,7 +122,7 @@ fn press(b: &mut Brain) -> Gesture {
     let mut g = Gesture::default();
     let hit = Hit {
         part: FACE,
-        pos: Vec3::Y,
+        pos: Vec3::new(b.x, 1., 0.),
         tri: 0,
         bary: Vec3::X,
     };
@@ -128,6 +132,16 @@ fn press(b: &mut Brain) -> Gesture {
 
 fn tap(b: &mut Brain) {
     press(b).release(0.05, b);
+}
+
+fn swing(b: &mut Brain) {
+    b.enter(Tiptoe);
+    b.enter(Hang);
+    for sway in [0.2, -0.2, 0.2, -0.2] {
+        b.sway = sway;
+        frames(b, 1);
+    }
+    b.respond(Intent::Release(Vec2::ZERO));
 }
 
 #[test]
@@ -262,6 +276,25 @@ fn switching_pets_or_losing_visibility_is_not_a_negative() {
 }
 
 #[test]
+fn autonomous_screen_bump_preserves_a_visible_unanswered_observation() {
+    let mut session = Session::default();
+    // This seed starts an idle run toward the nearby screen edge before the deadline.
+    let mut b = member_with_seed(&mut session, 14);
+    b.x = 7.8;
+    tap(&mut b);
+    frames(&mut b, 10);
+    let visible_since = habits(&mut b).now();
+    let bumped = (0..159).any(|_| {
+        let before = b.act;
+        frames(&mut b, 1);
+        matches!(before, Run | Skip) && b.act == Bump
+    });
+    assert!(bumped && habits(&mut b).now() < visible_since + FOLLOW);
+    frames(&mut b, 160);
+    assert_eq!(habits(&mut b).model.outcomes(), (0, 1));
+}
+
+#[test]
 fn unconfirmed_contacts_and_cancellation_are_never_scored() {
     let mut s = Session::default();
     let mut a = member(&mut s);
@@ -292,16 +325,9 @@ fn a_shared_summon_requires_exactly_one_catch() {
             b.enter(Bump);
         }
         for p in [&mut a, &mut b] {
-            if !p.chase_active {
-                continue;
+            if p.chase_active {
+                swing(p);
             }
-            p.enter(Tiptoe);
-            p.enter(Hang);
-            for sway in [0.2, -0.2, 0.2, -0.2] {
-                p.sway = sway;
-                frames(p, 1);
-            }
-            p.respond(Intent::Release(Vec2::ZERO));
         }
         for _ in 0..220 {
             frames(&mut a, 1);
@@ -311,6 +337,82 @@ fn a_shared_summon_requires_exactly_one_catch() {
         assert_eq!(habits(&mut a).model.outcomes(), (0, u32::from(!both)));
         assert_eq!(habits(&mut b).model.outcomes(), (0, 0));
     }
+}
+
+fn completed_swing_with_another_pet_still_chasing() -> (Brain, Brain) {
+    let mut session = Session::default();
+    let [mut a, mut b] = [(); 2].map(|_| member(&mut session));
+    b.x = -6.;
+    habits(&mut a).clock = Some(habits(&mut b).now());
+    habits(&mut a).presented(0, Rest);
+    tap(&mut a);
+    for p in [&mut a, &mut b] {
+        frames(p, 10);
+        p.pointer_event(Vec2::Y, Vec2::ZERO);
+        p.respond(Intent::Call);
+    }
+    b.enter(Chase);
+    swing(&mut a);
+    frames(&mut a, 20);
+    frames(&mut b, 24);
+    assert_eq!(a.act, Rest);
+    assert!(b.chase_active);
+    assert_eq!(habits(&mut a).model.outcomes(), (0, 0));
+    (a, b)
+}
+
+#[test]
+fn a_new_tap_credits_the_single_swing_to_its_owner_once() {
+    for same in [true, false] {
+        let (mut a, mut b) = completed_swing_with_another_pet_still_chasing();
+        b.lost_pointer();
+        assert_eq!(b.act, Sit);
+        // The new tap lands before A presents again.
+        tap(if same { &mut a } else { &mut b });
+        let immediate = if same { (1, 1) } else { (0, 0) };
+        assert_eq!(habits(&mut a).model.outcomes(), immediate);
+        assert_eq!(habits(&mut b).model.outcomes(), (0, 0));
+
+        frames(&mut a, 20);
+        frames(&mut b, 20);
+        assert_eq!(habits(&mut a).model.outcomes(), (1, 1));
+        assert_eq!(habits(&mut b).model.outcomes(), (0, 0));
+    }
+}
+
+#[test]
+fn a_completed_swing_survives_a_new_press_cancelled_while_visible() {
+    for hidden in [false, true] {
+        let (mut a, mut b) = completed_swing_with_another_pet_still_chasing();
+        b.lost_pointer();
+        tap(&mut b);
+        if hidden {
+            habits(&mut a).hide();
+        } else {
+            press(&mut a).cancel(&mut a);
+        }
+
+        frames(&mut a, 20);
+        frames(&mut b, 20);
+        let credited = u32::from(!hidden);
+        assert_eq!(habits(&mut a).model.outcomes(), (credited, credited));
+        assert_eq!(habits(&mut b).model.outcomes(), (0, 0));
+    }
+}
+
+#[test]
+fn a_late_second_catch_invalidates_the_completed_swing() {
+    let (mut a, mut b) = completed_swing_with_another_pet_still_chasing();
+    swing(&mut b);
+    frames(&mut a, 24);
+    frames(&mut b, 20);
+    assert_eq!(b.act, Rest);
+
+    tap(&mut b);
+    frames(&mut a, 20);
+    frames(&mut b, 20);
+    assert_eq!(habits(&mut a).model.outcomes(), (0, 0));
+    assert_eq!(habits(&mut b).model.outcomes(), (0, 0));
 }
 
 #[test]
