@@ -31,7 +31,7 @@ The menu offers **Open Download Page** if the installed app lacks the publisherâ
 | What you want to do | How to do it |
 | --- | --- |
 | Invite a friend | Launch the app again for each extra Migu. When two rest near each other on the same screen, they sometimes wave to each other. |
-| Try play habits (experimental) | Quit the app, then start it with `migu --play-habits`. Each Migu can learn to wait standing or sitting depending on when you keep playing. Closing her window clears what she learned. |
+| Try play habits (experimental) | Quit the app, then start it with `migu --play-habits`. Each Migu can learn to wait standing or sitting depending on when you keep playing. When you send one Migu home, only she forgets what she learned. When you quit the app, they all forget. |
 | Send one home | **Send One Home** appears in the tray when you have at least two. The last one to arrive goes home first. **Quit Migu** sends everyone home. |
 | Give her a swing | Shake the cursor to call her, then move it gently from side to side once she grabs on. Click to let her drop. |
 | Turn off shake to call | Turn off **Settings â†’ Shake mouse to call**. This applies to all Migus and stays off when you reopen the app. |
