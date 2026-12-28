@@ -26,7 +26,7 @@ enum Input {
     Pat(Stroke),
     Patted { can_show: bool },
     Poke,
-    Lift { start_y: f32, raised: bool },
+    Lift { start_y: Option<f32>, raised: bool },
     Chasing { pursued: bool },
     Swing(SwingProgress),
     Descending(Game),
@@ -140,9 +140,8 @@ impl Habits {
         }
     }
 
-    pub(crate) fn grab(&mut self, start_y: f32) {
+    pub(crate) fn grab(&mut self) {
         if let Some(memory) = self.press_memory
-            && start_y.is_finite()
             && !matches!(
                 self.input,
                 Some(Input::Pat(Stroke::Held) | Input::Patted { .. })
@@ -150,7 +149,7 @@ impl Habits {
         {
             self.begin(
                 Input::Lift {
-                    start_y,
+                    start_y: None,
                     raised: false,
                 },
                 memory,
@@ -160,14 +159,24 @@ impl Habits {
         }
     }
 
-    pub(crate) fn lift_at(&mut self, y: f32) {
+    pub(crate) fn lift_at(&mut self, before_y: f32, y: f32, pointer_rise: f32) {
         if let Some(Input::Lift { start_y, raised }) = &mut self.input {
-            *raised |= y.is_finite() && y > *start_y + LIFT_HEIGHT;
+            // Start from the visible pose, including any height from the hop.
+            let start_y = *start_y.get_or_insert(before_y);
+            *raised |= start_y.is_finite()
+                && y.is_finite()
+                && y > start_y + LIFT_HEIGHT
+                && pointer_rise.is_finite()
+                && pointer_rise > LIFT_HEIGHT;
         }
     }
 
     pub(crate) fn relocate(&mut self, dy: f32) {
-        if let Some(Input::Lift { start_y, .. }) = &mut self.input {
+        if let Some(Input::Lift {
+            start_y: Some(start_y),
+            ..
+        }) = &mut self.input
+        {
             *start_y += dy;
         }
     }

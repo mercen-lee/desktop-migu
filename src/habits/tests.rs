@@ -280,6 +280,56 @@ fn a_lift_needs_height_and_a_normal_release() {
 }
 
 #[test]
+fn a_lift_during_a_hop_requires_raising_the_pointer() {
+    let rig = Rig::load().unwrap();
+    let drags = [
+        (0, 0., false),
+        (18, 0., false),
+        (18, 0.1, false),
+        (18, 0.35, false),
+        (0, 0.35, true),
+    ];
+    let memories = drags.map(|(delay, rise, at_ceiling)| {
+        let mut pet = member(&rig, SEED, true);
+        pet.brain.enter(Hop);
+        advance_frames(&mut pet, &rig, 1..36);
+        let (lo, hi) = pet.drawing.bounds();
+        assert!(lo.y > 0.2);
+        let start = Vec2::new(pet.brain.x - 0.16, lo.y + 0.314);
+        let down_t = 36. * FRAME;
+        pet.moved(&rig, start, down_t);
+        pet.button(&rig, true, down_t);
+
+        let drag = 36 + delay;
+        advance_frames(&mut pet, &rig, 36..drag);
+        assert_eq!(pet.brain.act, Hop);
+        if at_ceiling {
+            pet.brain.limits.y = hi.y + crate::brain::SCREEN_MARGIN + 0.05;
+        }
+        let target = start + Vec2::new(0.38, rise);
+        pet.moved(&rig, target, drag as f32 * FRAME + 0.006);
+        assert_eq!(pet.brain.act, Hold);
+        if at_ceiling {
+            pet.stick();
+            near(pet.drawing.bounds().0.y - lo.y, 0.05);
+        }
+
+        let release = drag + 19;
+        advance_frames(&mut pet, &rig, drag + 1..release);
+        pet.button(&rig, false, release as f32 * FRAME);
+        assert_eq!(pet.brain.act, Drop);
+        let mut landed = false;
+        for frame in release..180 {
+            advance(&mut pet, &rig, frame as f32 * FRAME);
+            landed |= pet.brain.act == Land;
+        }
+        assert!(landed);
+        habits(&pet).memory
+    });
+    assert_eq!(memories, [0., 0., 0., 0.2, 0.]);
+}
+
+#[test]
 fn a_cancelled_or_unattributed_swing_does_not_change_memory() {
     #[derive(Clone, Copy, Debug)]
     enum Interruption {

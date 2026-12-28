@@ -815,7 +815,7 @@ impl Brain {
                 if _pointer_held.is_some()
                     && let Some(h) = &mut self.habits
                 {
-                    h.grab(self.y);
+                    h.grab();
                 }
                 self.pickup = ease(self.y - self.floor(), 0., 0.15);
                 self.enter(Hold);
