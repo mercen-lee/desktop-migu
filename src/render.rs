@@ -350,7 +350,7 @@ impl Renderer {
                 continue;
             }
             if peer.d == d {
-                let renderer = Self::build(d, q, rig, format, Some(peer.prints.clone()));
+                let renderer = Self::build(d, q, rig, format, peer.prints.clone());
                 return Ok((rig.clone(), renderer));
             }
             model = Some(rig);
@@ -359,12 +359,45 @@ impl Renderer {
             Some(rig) => rig.clone(),
             None => Rc::new(Rig::for_outfit(outfit)?),
         };
-        let renderer = Self::new(d, q, &rig, format);
+        let renderer = Self::new(d, q, &rig, format)?;
         Ok((rig, renderer))
     }
 
-    pub fn new(d: Device, q: Queue, rig: &Rig, format: TextureFormat) -> Self {
-        Self::build(d, q, rig, format, None)
+    pub fn new(d: Device, q: Queue, rig: &Rig, format: TextureFormat) -> anyhow::Result<Self> {
+        // Upload one print at a time. The queue copies the pixels before
+        // returning, so the first image can be dropped before decoding the next.
+        let upload = |image: &crate::rig::Print| -> anyhow::Result<TextureView> {
+            let p = image.decode()?;
+            let t = d.create_texture_with_data(
+                &q,
+                &TextureDescriptor {
+                    label: Some("Cotton print"),
+                    size: Extent3d {
+                        width: p.size[0],
+                        height: p.size[1],
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                util::TextureDataOrder::LayerMajor,
+                &p.pixels,
+            );
+            Ok(t.create_view(&Default::default()))
+        };
+        let [face, fabric] = &rig.images;
+        let face = upload(face)?;
+        let fabric = upload(fabric).inspect_err(|_| {
+            // No frame may follow a failed outfit change. Submit the pending
+            // face upload so its staging memory can be reclaimed.
+            q.submit([]);
+        })?;
+        let prints = [face, fabric];
+        Ok(Self::build(d, q, rig, format, prints))
     }
 
     fn build(
@@ -372,7 +405,7 @@ impl Renderer {
         q: Queue,
         rig: &Rig,
         format: TextureFormat,
-        prints: Option<[TextureView; 2]>,
+        prints: [TextureView; 2],
     ) -> Self {
         let buf = |usage, contents: &[u8]| {
             d.create_buffer_init(&util::BufferInitDescriptor {
@@ -442,30 +475,6 @@ impl Renderer {
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
             ..Default::default()
-        });
-        let prints = prints.unwrap_or_else(|| {
-            rig.images.each_ref().map(|p| {
-                let t = d.create_texture_with_data(
-                    &q,
-                    &TextureDescriptor {
-                        label: Some("Cotton print"),
-                        size: Extent3d {
-                            width: p.size[0],
-                            height: p.size[1],
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: TextureDimension::D2,
-                        format: TextureFormat::Rgba8Unorm,
-                        usage: TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    },
-                    util::TextureDataOrder::LayerMajor,
-                    &p.pixels,
-                );
-                t.create_view(&Default::default())
-            })
         });
         let mut entries = vec![
             BindGroupEntry {

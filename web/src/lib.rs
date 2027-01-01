@@ -124,7 +124,7 @@ impl Stage {
         }
         surface.configure(&device, &config);
         let rig = Rig::load().map_err(fail)?;
-        let renderer = Renderer::new(device, queue, &rig, config.format);
+        let renderer = Renderer::new(device, queue, &rig, config.format).map_err(fail)?;
         let view = view(w, h, scale, floor);
         let pet = seated(&rig, seed, &view);
         Ok(Self {
