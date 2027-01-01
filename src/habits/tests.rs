@@ -481,6 +481,8 @@ fn only_attributed_completed_strokes_change_memory() {
         let mut pet = member(&rig, 0, false);
         pet.brain.enter(Hop);
         press_at_down(&mut pet, &rig, 0.);
+        // Include the first half of the stroke so motion spans 0.1 to 0.6 s.
+        pet.moved(&rig, DOWN + 0.04 * Vec2::X, 0.1);
         pet.moved(&rig, DOWN + 0.08 * Vec2::X, 0.2);
         pet.moved(&rig, DOWN, 0.31);
         assert_eq!(pet.brain.act, Pat);
@@ -547,13 +549,233 @@ fn a_poke_uses_the_memory_from_the_start_of_its_contact() {
     h.release_contact();
 
     h.press();
-    h.transition(Poke, Rest, 0.5);
+    h.transition(Poke, Rest);
     near(h.memory, -0.2);
     assert!(h.choose(true).is_none());
 
     h.poke();
     h.release_contact();
-    h.transition(Poke, Rest, 0.5);
+    h.transition(Poke, Rest);
     near(h.pending.unwrap(), 0.5 - h.bias);
     near(h.memory, -0.36);
+}
+
+fn lift_after_press(rig: &Rig, poke: bool, dip: bool, hz: usize, solo: bool) -> f32 {
+    let mut pet = member(rig, SEED, solo);
+    let mut start = None;
+    let mut cleared = false;
+    let mut landed = false;
+    for i in 0..3 * hz {
+        let t = i as f32 / hz as f32;
+        // Keep the same press and release times at all three input rates.
+        let sample = i * 120 / hz;
+        match sample {
+            24 if poke => press_at_down(&mut pet, rig, t),
+            32 if poke => {
+                pet.button(rig, false, t);
+                assert_eq!(pet.brain.act, Poke);
+            }
+            44 => press_at_down(&mut pet, rig, t),
+            48 if dip => {
+                pet.moved(rig, DOWN - Vec2::Y * 0.09, t);
+                assert_eq!(pet.brain.act, Press);
+            }
+            60..=104 => {
+                let rise = (sample - 56) as f32 / 48.;
+                let q = DOWN + Vec2::new(0.15, 0.69) * rise;
+                let y = pet.drawing.bounds().0.y;
+                pet.moved(rig, q, t);
+                if pet.brain.act == Hold {
+                    let before = *start.get_or_insert(y);
+                    cleared |= pet.brain.y > before + 0.20 && q.y > DOWN.y + 0.20;
+                }
+            }
+            160 => {
+                pet.button(rig, false, t);
+                assert_eq!(pet.brain.act, Drop);
+            }
+            _ => {}
+        }
+        pet.advance(rig, 1. / hz as f32, t);
+        pet.stick();
+        landed |= pet.brain.act == Land;
+    }
+    assert!(cleared && landed);
+    habits(&pet).memory
+}
+
+#[test]
+fn a_press_interrupting_a_poke_can_still_become_a_lift() {
+    let rig = Rig::load().unwrap();
+    for hz in [30, 60, 120] {
+        for solo in [true, false] {
+            near(lift_after_press(&rig, true, false, hz, solo), 0.2);
+            near(lift_after_press(&rig, false, true, hz, solo), 0.2);
+            near(lift_after_press(&rig, true, true, hz, solo), 0.2);
+        }
+    }
+}
+
+fn tail_point(p: &Pet, rig: &Rig) -> Vec2 {
+    let (lo, hi) = p.drawing.bounds();
+    for i in 0..44 {
+        for j in 0..36 {
+            let q = lo + (hi - lo) * Vec2::new((i as f32 + 0.5) / 44., (j as f32 + 0.5) / 36.);
+            if p.drawing
+                .pick(rig, q)
+                .is_some_and(|h| crate::rig::TAILS.contains(&h.part))
+            {
+                return q;
+            }
+        }
+    }
+    panic!("No visible tail found")
+}
+
+#[test]
+fn a_light_tug_cannot_finish_an_interrupted_poke_or_landing() {
+    let rig = Rig::load().unwrap();
+    for game in [Game::Poke, Game::Lift, Game::Swing] {
+        for tug in [false, true] {
+            let mut pet = member(&rig, SEED, true);
+            let mut input = play_input(&rig, game, |p, t| release_swing(p, &rig, t));
+            let mut frame = 0;
+            while frame < 600 {
+                input(&mut pet, frame);
+                if matches!(pet.brain.act, Poke | Land) {
+                    break;
+                }
+                advance(&mut pet, &rig, frame as f32 * FRAME);
+                frame += 1;
+            }
+            advance_frames(&mut pet, &rig, frame..frame + 12);
+            assert!(matches!(pet.brain.act, Poke | Land));
+            near(pet.brain.t, 0.20);
+
+            // Same grip, destination and release. Only the small first motion differs.
+            let q = tail_point(&pet, &rig);
+            let delta = Vec2::new(0.49, 0.92);
+            let start = frame + 12;
+            pet.moved(&rig, q, start as f32 * FRAME);
+            pet.button(&rig, true, start as f32 * FRAME);
+            advance(&mut pet, &rig, start as f32 * FRAME);
+            if tug {
+                pet.moved(&rig, q + delta * 0.027, (start + 1) as f32 * FRAME);
+                assert!(pet.brain.tail_grip.is_some());
+            }
+            advance_frames(&mut pet, &rig, start + 1..start + 4);
+            near(habits(&pet).memory, 0.);
+            let y = pet.drawing.bounds().0.y;
+            pet.moved(&rig, q + delta, (start + 4) as f32 * FRAME);
+            assert_eq!(pet.brain.act, Hold);
+            assert!(pet.brain.y > y + 0.20);
+            advance_frames(&mut pet, &rig, start + 4..start + 25);
+            pet.button(&rig, false, (start + 25) as f32 * FRAME);
+            assert_eq!(pet.brain.act, Drop);
+            advance_frames(&mut pet, &rig, start + 25..start + 150);
+            near(habits(&pet).memory, 0.2);
+        }
+    }
+}
+
+#[test]
+fn short_strokes_still_delight_without_learning_or_choosing_a_pose() {
+    let rig = Rig::load().unwrap();
+    for (held, solo) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut pet = member(&rig, SEED, solo);
+        let rng = habits(&pet).rng;
+        let mut delighted = false;
+        for i in 0..180 {
+            let t = i as f32 * FRAME;
+            if held {
+                match i {
+                    12 => press_at_down(&mut pet, &rig, t),
+                    15 => {
+                        pet.moved(&rig, DOWN + Vec2::X * 0.08, t);
+                    }
+                    19 => {
+                        pet.moved(&rig, DOWN, t);
+                    }
+                    20 => pet.button(&rig, false, t),
+                    _ => {}
+                }
+            } else if (12..=22).contains(&i) {
+                let q = pat_waypoint(&pet, t - 0.2);
+                pet.moved(&rig, q, t);
+            }
+            advance(&mut pet, &rig, t);
+            delighted |= pet.brain.act == Delight;
+        }
+        assert!(delighted);
+        near(habits(&pet).memory, 0.);
+        assert_eq!(habits(&pet).rng, rng);
+    }
+}
+
+#[test]
+fn only_continuous_motion_counts_toward_the_pat_threshold() {
+    let rig = Rig::load().unwrap();
+    for (ages, expected) in [
+        ([0., 0.10, 0.22, 0.33, 0.449], 0.),
+        ([0., 0.10, 0.22, 0.33, 0.450], -0.2),
+        ([0., 0.10, 0.22, 0.42, 0.54], 0.),
+    ] {
+        let mut pet = member(&rig, SEED, false);
+        press_at_down(&mut pet, &rig, 0.);
+        let mut last = 0.;
+        for (i, age) in ages.into_iter().enumerate() {
+            let t = 0.05 + age;
+            pet.advance(&rig, t - last, t);
+            let dx = if i % 2 == 0 { 0.08 } else { 0. };
+            pet.moved(&rig, DOWN + Vec2::X * dx, t);
+            last = t;
+        }
+        assert_eq!(pet.brain.act, Pat);
+        // The button is still down when the reaction ends.
+        for i in 1..=45 {
+            advance(&mut pet, &rig, last + i as f32 * FRAME);
+        }
+        assert_eq!(pet.brain.act, Delight);
+        near(habits(&pet).memory, 0.);
+        pet.button(&rig, false, last + 0.75);
+        for i in 46..=165 {
+            advance(&mut pet, &rig, last + i as f32 * FRAME);
+        }
+        near(habits(&pet).memory, expected);
+    }
+}
+
+#[test]
+fn a_long_touch_stroke_needs_a_normal_release() {
+    use TouchPhase::*;
+    let rig = Rig::load().unwrap();
+    let view = View::new(1024, 704, 1.);
+    for (end, expected) in [(Ended, -0.2), (Cancelled, 0.)] {
+        let mut pet = member(&rig, SEED, false);
+        let mut touch = TouchInput::default();
+        for i in 0..180 {
+            let t = i as f32 * FRAME;
+            if i <= 40 {
+                let dx = 0.12 * (t * 1.8 * TAU).sin();
+                let point = view.screen(DOWN + Vec2::X * dx);
+                let event = Touch {
+                    device_id: DeviceId::dummy(),
+                    phase: match i {
+                        0 => Started,
+                        40 => end,
+                        _ => Moved,
+                    },
+                    location: PhysicalPosition::new(point.x.into(), point.y.into()),
+                    force: None,
+                    id: 1,
+                };
+                touch.event(event, t, &view, 1., &rig, &mut pet);
+                if i == 39 {
+                    assert_eq!(pet.brain.act, Pat);
+                }
+            }
+            advance(&mut pet, &rig, t);
+        }
+        near(habits(&pet).memory, expected);
+    }
 }

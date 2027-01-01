@@ -490,7 +490,7 @@ impl Brain {
             if self.manual {
                 h.cancel();
             } else {
-                h.transition(old, next, self.t);
+                h.transition(old, next);
             }
         }
         // Grabbing detaches the feet. Only a throw from a window keeps
@@ -700,10 +700,14 @@ impl Brain {
     fn react(&mut self, action: Intent, _pointer_held: Option<bool>) {
         use Intent as I;
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(action, I::Cancel | I::Shake(_))
-            && let Some(h) = &mut self.habits
-        {
-            h.cancel();
+        if let Some(h) = &mut self.habits {
+            match action {
+                I::Cancel | I::Shake(_) => h.cancel(),
+                // Both can turn into a lift. A tug can also force Rest before
+                // a poke or landing would have finished on its own.
+                I::Press(..) | I::Tug(_) => h.interrupt_reaction(),
+                _ => {}
+            }
         }
         match action {
             // Only the repeated pointer shake in Gesture can start a pursuit.

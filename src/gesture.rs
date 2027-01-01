@@ -9,6 +9,7 @@ use glam::Vec2;
 
 pub const SHAKE_SPEED: f32 = 3.15;
 pub const PATTED: f32 = 0.45;
+pub(crate) const PAT_GAP: f32 = 0.16;
 
 // Half swings in each direction. A gentle wave of the mouse reaches this
 // lean well before it is rough enough to annoy her.
@@ -324,6 +325,7 @@ impl Gesture {
         let previous_motion = self.last.map_or(t, |(_, previous)| previous);
         self.relative = RelativeSwing::default();
         let d = self.track(p, t, b);
+        let horizontal = d.x.abs() > d.y.abs() * 1.3;
         if let Some(c) = &mut self.down {
             // A single downstroke can outlast the whole sit-down. Wait for
             // a fresh contact before it can squeeze or lift her again.
@@ -420,6 +422,14 @@ impl Gesture {
                 Mode::Press => b.respond(Intent::Press(c.hit, (-delta.y / 0.37).max(0.18))),
                 _ => {}
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if head
+                && horizontal
+                && matches!(c.mode, Mode::Pending | Mode::Pat)
+                && let Some(h) = &mut b.habits
+            {
+                h.stroke_motion(t);
+            }
             return;
         }
         if matches!(b.act, Action::Hang | Action::Hold | Action::Drop) {
@@ -434,12 +444,12 @@ impl Gesture {
         if let Some(h) = hit {
             self.swing = Swing::default();
             if hair(h.part) || TAILS.contains(&h.part) {
-                if t - self.pat_last > 0.16 || t - self.pat_start > 0.84 {
+                if t - self.pat_last > PAT_GAP || t - self.pat_start > 0.84 {
                     self.pat_length = 0.;
                     self.pat_start = t;
                 }
                 self.pat_last = t;
-                if self.v.length() < 2.2 && d.x.abs() > d.y.abs() * 1.3 {
+                if self.v.length() < 2.2 && horizontal {
                     #[cfg(not(target_arch = "wasm32"))]
                     if self.pat_length == 0. {
                         // The first delta also depends on its previous sample.
@@ -457,6 +467,10 @@ impl Gesture {
                         b.respond(Intent::Pat);
                         self.pat_length = 0.;
                         self.pat_start = t;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(h) = &mut b.habits {
+                        h.stroke_motion(t);
                     }
                 }
             }

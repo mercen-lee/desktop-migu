@@ -1,6 +1,6 @@
 use crate::{
     brain::{Action, Action::*},
-    gesture::{PATTED, SwingProgress},
+    gesture::{PAT_GAP, PATTED, SwingProgress},
 };
 
 #[cfg(test)]
@@ -23,7 +23,8 @@ enum Stroke {
 }
 
 enum Input {
-    Pat(Stroke),
+    // Remember whether motion reached PATTED, even if released before Delight.
+    Pat(Stroke, bool),
     Patted { can_show: bool },
     Poke,
     Lift { start_y: Option<f32>, raised: bool },
@@ -35,6 +36,8 @@ enum Input {
 pub(crate) struct Habits {
     input: Option<Input>,
     press_memory: Option<f32>,
+    // First and latest moving samples, including the lead-in before recognition.
+    pat_motion: Option<(f32, f32)>,
     play_memory: f32,
     memory: f32,
     bias: f32,
@@ -49,6 +52,7 @@ impl Habits {
         Self {
             input: None,
             press_memory: None,
+            pat_motion: None,
             play_memory: 0.,
             memory: 0.,
             bias: if seed & 1 == 0 { 0.08 } else { -0.08 },
@@ -65,13 +69,16 @@ impl Habits {
             return;
         }
         self.solo_since = None;
+        if self.press_memory.is_none() {
+            self.pat_motion = None;
+        }
         if matches!(
             self.input,
             Some(
                 Input::Chasing { .. }
                     | Input::Swing(_)
                     | Input::Descending(Game::Swing)
-                    | Input::Pat(Stroke::Hover)
+                    | Input::Pat(Stroke::Hover, _)
             )
         ) {
             self.cancel();
@@ -105,8 +112,9 @@ impl Habits {
 
     pub(crate) fn release_contact(&mut self) {
         self.press_memory = None;
+        self.pat_motion = None;
         match &mut self.input {
-            Some(Input::Pat(stroke @ Stroke::Held)) => *stroke = Stroke::Released,
+            Some(Input::Pat(stroke @ Stroke::Held, _)) => *stroke = Stroke::Released,
             Some(Input::Patted { can_show }) => {
                 let can_show = *can_show;
                 self.finish(Game::Pat);
@@ -121,16 +129,32 @@ impl Habits {
     pub(crate) fn pat(&mut self, held: bool) {
         self.pending = None;
         match (held, &self.input) {
-            (true, Some(Input::Pat(Stroke::Held) | Input::Patted { .. }))
-            | (false, Some(Input::Pat(Stroke::Hover))) => {}
+            (true, Some(Input::Pat(Stroke::Held, _) | Input::Patted { .. }))
+            | (false, Some(Input::Pat(Stroke::Hover, _))) => {}
             (true, _) => {
                 if let Some(memory) = self.press_memory {
-                    self.begin(Input::Pat(Stroke::Held), memory);
+                    self.begin(Input::Pat(Stroke::Held, false), memory);
                 } else {
                     self.input = None;
                 }
             }
-            (false, _) => self.begin(Input::Pat(Stroke::Hover), self.memory),
+            (false, _) => self.begin(Input::Pat(Stroke::Hover, false), self.memory),
+        }
+    }
+
+    pub(crate) fn stroke_motion(&mut self, t: f32) {
+        if self.occluded || (self.press_memory.is_none() && !self.was_solo_at(t)) {
+            return;
+        }
+        let (start, last) = self.pat_motion.get_or_insert((t, t));
+        if t < *last || t - *last > PAT_GAP {
+            *start = t;
+        }
+        *last = t;
+        if t >= *start + PATTED
+            && let Some(Input::Pat(Stroke::Hover | Stroke::Held, long_enough)) = &mut self.input
+        {
+            *long_enough = true;
         }
     }
 
@@ -144,7 +168,7 @@ impl Habits {
         if let Some(memory) = self.press_memory
             && !matches!(
                 self.input,
-                Some(Input::Pat(Stroke::Held) | Input::Patted { .. })
+                Some(Input::Pat(Stroke::Held, _) | Input::Patted { .. })
             )
         {
             self.begin(
@@ -191,6 +215,7 @@ impl Habits {
     }
 
     pub(crate) fn uncertain_pointer(&mut self) {
+        self.pat_motion = None;
         if matches!(self.input, Some(Input::Chasing { .. } | Input::Swing(_))) {
             self.input = None;
         }
@@ -212,14 +237,15 @@ impl Habits {
         }
     }
 
-    pub(crate) fn transition(&mut self, from: Action, to: Action, elapsed: f32) {
+    pub(crate) fn transition(&mut self, from: Action, to: Action) {
         use Input as I;
         match (&mut self.input, from, to) {
             (_, _, Bump | Stamp | Sulk | Cry | Brush | Fix) => self.cancel(),
             (None, Delight, Watch | Stand) => {}
             (None, _, _) => self.pending = None,
-            (Some(I::Pat(_)), _, Pat) => {}
-            (Some(I::Pat(stroke)), Pat, Delight) if elapsed >= PATTED => match stroke {
+            (Some(I::Pat(..)), _, Pat) => {}
+            (Some(I::Pat(_, false)), Pat, Delight) => self.interrupt_reaction(),
+            (Some(I::Pat(stroke, true)), Pat, Delight) => match stroke {
                 Stroke::Held => self.input = Some(I::Patted { can_show: true }),
                 Stroke::Hover | Stroke::Released => self.finish(Game::Pat),
             },
@@ -279,19 +305,26 @@ impl Habits {
 
     pub(crate) fn cancel_contact(&mut self) {
         self.press_memory = None;
+        self.pat_motion = None;
         // Losing the pointer can follow a normal release. Let the reaction
         // finish if the hand already let go.
         if !matches!(
             self.input,
-            Some(Input::Poke | Input::Descending(_) | Input::Pat(Stroke::Released))
+            Some(Input::Poke | Input::Descending(_) | Input::Pat(Stroke::Released, _))
         ) {
             self.input = None;
         }
     }
 
-    pub(crate) fn cancel(&mut self) {
+    // Discard the old reaction without losing the new hand's starting memory.
+    pub(crate) fn interrupt_reaction(&mut self) {
         self.input = None;
-        self.press_memory = None;
         self.pending = None;
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.interrupt_reaction();
+        self.press_memory = None;
+        self.pat_motion = None;
     }
 }
