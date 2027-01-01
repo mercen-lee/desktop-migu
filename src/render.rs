@@ -345,25 +345,41 @@ impl Renderer {
         peers: impl IntoIterator<Item = (&'a Rc<Rig>, &'a Self)>,
     ) -> anyhow::Result<(Rc<Rig>, Self)> {
         let mut model = None;
+        let mut face = None;
         for (rig, peer) in peers {
-            if rig.outfit != outfit {
-                continue;
+            if rig.outfit == outfit {
+                if peer.d == d {
+                    let views = peer.prints.clone();
+                    return Ok((rig.clone(), Self::build(d, q, rig, format, views)));
+                }
+                model = Some(rig);
+            } else if peer.d == d && rig.uses_base_face {
+                // Keep looking for an exact outfit on this device.
+                face = Some(&peer.prints[0]);
             }
-            if peer.d == d {
-                let renderer = Self::build(d, q, rig, format, peer.prints.clone());
-                return Ok((rig.clone(), renderer));
-            }
-            model = Some(rig);
         }
         let rig = match model {
             Some(rig) => rig.clone(),
             None => Rc::new(Rig::for_outfit(outfit)?),
         };
-        let renderer = Self::new(d, q, &rig, format)?;
+        let renderer = match face.filter(|_| rig.uses_base_face) {
+            Some(face) => Self::with_face(d, q, &rig, format, Some(face))?,
+            None => Self::new(d, q, &rig, format)?,
+        };
         Ok((rig, renderer))
     }
 
     pub fn new(d: Device, q: Queue, rig: &Rig, format: TextureFormat) -> anyhow::Result<Self> {
+        Self::with_face(d, q, rig, format, None)
+    }
+
+    fn with_face(
+        d: Device,
+        q: Queue,
+        rig: &Rig,
+        format: TextureFormat,
+        shared: Option<&TextureView>,
+    ) -> anyhow::Result<Self> {
         // Upload one print at a time. The queue copies the pixels before
         // returning, so the first image can be dropped before decoding the next.
         let upload = |image: &crate::rig::Print| -> anyhow::Result<TextureView> {
@@ -390,6 +406,10 @@ impl Renderer {
             Ok(t.create_view(&Default::default()))
         };
         let [face, fabric] = &rig.images;
+        if let Some(face) = shared {
+            let prints = [face.clone(), upload(fabric)?];
+            return Ok(Self::build(d, q, rig, format, prints));
+        }
         let face = upload(face)?;
         let fabric = upload(fabric).inspect_err(|_| {
             // No frame may follow a failed outfit change. Submit the pending
@@ -868,15 +888,16 @@ mod tests {
     const FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
     #[test]
-    fn windows_keep_independent_poses_and_share_only_the_same_outfit() -> anyhow::Result<()> {
+    fn windows_share_the_face_but_keep_independent_clothes_and_poses() -> anyhow::Result<()> {
         let mut rig = Rc::new(Rig::load()?);
         let mut camera = Camera::new(&rig, 320, 240, 1.)?;
         let mut pet = Pet::new(&rig, 17, camera.view.limits());
         let before = camera.frame(&pet.drawing)?;
         let first = &camera.renderer;
-        let mut wardrobe = Wardrobe::prepare(Outfit::Sheep, first, FORMAT, [])?;
+        let mut wardrobe = Wardrobe::prepare(Outfit::Sheep, first, FORMAT, [(&rig, first)])?;
         let (sheep, pending) = wardrobe.next.as_deref().unwrap();
-        assert_ne!(pending.prints, first.prints);
+        assert_eq!(pending.prints[0], first.prints[0]);
+        assert_ne!(pending.prints[1], first.prints[1]);
 
         // A window opening during the countdown can use either outfit.
         let open = |outfit| {
@@ -910,6 +931,24 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_face_is_not_shared_across_outfits() -> anyhow::Result<()> {
+        let mut other = Rig::for_outfit(Outfit::Santa)?;
+        other.uses_base_face = false;
+        let other = Rc::new(other);
+        let camera = Camera::new(&other, 320, 240, 1.)?;
+        let first = &camera.renderer;
+        let (_, next) = Renderer::for_window(
+            first.d.clone(),
+            first.q.clone(),
+            Outfit::Default,
+            FORMAT,
+            [(&other, first)],
+        )?;
+        assert_ne!(first.prints[0], next.prints[0]);
+        Ok(())
+    }
+
+    #[test]
     fn another_device_reuses_the_model_but_uploads_its_own_prints() -> anyhow::Result<()> {
         let instance = Instance::default();
         let device = || {
@@ -924,14 +963,35 @@ mod tests {
         let (shared, second) = Renderer::for_window(d, q, Outfit::Santa, FORMAT, [(&rig, &first)])?;
         assert_ne!(first.d, second.d);
         assert!(Rc::ptr_eq(&rig, &shared));
-        assert_ne!(first.prints, second.prints);
+        assert_ne!(first.prints[0], second.prints[0]);
+        assert_ne!(first.prints[1], second.prints[1]);
+
+        // A remote model and a local face can come from different peers.
+        let (base, local) = Renderer::for_window(
+            second.d.clone(),
+            second.q.clone(),
+            Outfit::Default,
+            FORMAT,
+            [(&rig, &first)],
+        )?;
+        assert_ne!(local.prints[0], first.prints[0]);
+        let (santa, dressed) = Renderer::for_window(
+            local.d.clone(),
+            local.q.clone(),
+            Outfit::Santa,
+            FORMAT,
+            [(&rig, &first), (&base, &local)],
+        )?;
+        assert!(Rc::ptr_eq(&rig, &santa));
+        assert_eq!(dressed.prints[0], local.prints[0]);
+        assert_ne!(dressed.prints[1], local.prints[1]);
 
         // A match on another device must not hide a later local match.
         let next = Wardrobe::prepare(
             Outfit::Santa,
             &second,
             FORMAT,
-            [(&rig, &first), (&shared, &second)],
+            [(&rig, &first), (&base, &local), (&shared, &second)],
         )?;
         assert_eq!(next.next.unwrap().1.prints, second.prints);
         Ok(())

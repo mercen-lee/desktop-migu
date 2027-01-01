@@ -161,6 +161,8 @@ struct Leg {
 
 pub struct Rig {
     pub outfit: Outfit,
+    // A replacement face panel may have a different print.
+    pub uses_base_face: bool,
     bell_pin: Option<Vec3>,
     legs: [Leg; 2],
     neckline: Vec<(usize, f32)>,
@@ -560,6 +562,7 @@ impl Rig {
         });
         Ok(Self {
             outfit,
+            uses_base_face: !panels.contains_key(&FACE),
             neckline,
             bell_pin,
             legs,
