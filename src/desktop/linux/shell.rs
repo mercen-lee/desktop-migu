@@ -12,8 +12,6 @@ const NAME: &str = "net.mercen.migu.Shell";
 const PATH: &str = "/net/mercen/migu/Shell";
 // The Shell is busy for a moment when it starts or opens the overview.
 const PATIENCE: Duration = Duration::from_secs(1);
-/// Opens the id of a size in the panel menu, before its percentage.
-pub const SIZE: &str = "size:";
 const WINDOWS: Duration = Duration::from_millis(40);
 
 /// Position in root pixels, and the X11 mask of the primary button.
@@ -240,10 +238,8 @@ impl Shell {
                 let command = match message.body().deserialize::<&str>() {
                     Ok("sound") => Command::ToggleSound,
                     Ok("mouse-shake") => Command::ToggleMouseShake,
-                    Ok("santa") => Command::ToggleSanta,
                     Ok("startup") => Command::ToggleStartup,
                     Ok("update") => Command::Update,
-                    Ok("remove") => Command::Remove,
                     Ok("quit") => Command::Quit,
                     // The Shell also restarts an extension when another one is
                     // turned off. Only go if it does not come back.
@@ -258,11 +254,7 @@ impl Shell {
                         crate::tray::open_url(crate::tray::WEBSITE);
                         continue;
                     }
-                    Ok(id) => match id.strip_prefix(SIZE).and_then(|size| size.parse().ok()) {
-                        Some(size) => Command::SetSize(size),
-                        None => continue,
-                    },
-                    Err(_) => continue,
+                    _ => continue,
                 };
                 if proxy.send_event(command).is_err() {
                     break;

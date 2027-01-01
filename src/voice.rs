@@ -128,6 +128,17 @@ impl Voice {
         self.cue.replace(take);
         self.age = 0;
     }
+    /// Ten single-syllable calls. The last one is the emphatic catch.
+    pub(crate) fn count(&mut self, beat: usize) {
+        const CALLS: [usize; 10] = [
+            CHIRP_01, CHIRP_02, CHIRP_01, CHIRP_03, WELCOME_03, CHIRP_02, CHIRP_03, CHIRP_01,
+            CHIRP_02, HANG_01,
+        ];
+        self.set_take(Some(CALLS[beat]));
+    }
+    pub(crate) fn cheer(&mut self) {
+        self.if_free(&[DELIGHT_01, LAUGH_05]);
+    }
     fn speak(&mut self, pool: &[usize]) {
         let start = self.draw(pool.len());
         let mut selected = pool[start];
@@ -256,7 +267,7 @@ impl Voice {
             self.lifted = false;
             self.turned_back = false;
             self.motion.swing = None;
-            if b.manual || (self.from == Lie && b.act != Lie) {
+            if b.manual || (self.from == Lie && b.act != Lie && b.countdown.is_none()) {
                 self.set_take(None);
             }
             self.ambient = b.manual || (self.chatter && self.frame >= self.next_idle);
@@ -265,6 +276,10 @@ impl Voice {
             }
         } else {
             self.beat += 1;
+        }
+        // The shared New Year sounds also own the cheer after midnight.
+        if b.countdown.is_some() {
+            return;
         }
         let n = self.beat;
         let cursor = b.pointer.is_some();
@@ -504,9 +519,7 @@ impl Voice {
             Delight if n == beat_at(0.25) && self.from == Pat => {
                 self.if_free(&[PAT_05, PAT_06, DELIGHT_01, LAUGH_06])
             }
-            Delight if n == beat_at(0.08) && !matches!(self.from, Press | Pat) => {
-                self.if_free(&[DELIGHT_01, LAUGH_05])
-            }
+            Delight if n == beat_at(0.08) && !matches!(self.from, Press | Pat) => self.cheer(),
             _ => {}
         }
     }

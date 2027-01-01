@@ -142,7 +142,13 @@ fn export_review() -> Result<()> {
 #[test]
 #[ignore]
 fn export_santa() -> Result<()> {
-    export_poses(&Rig::for_christmas(true)?)
+    export_poses(&Rig::for_outfit(Outfit::Santa)?)
+}
+
+#[test]
+#[ignore]
+fn export_sheep() -> Result<()> {
+    export_poses(&Rig::for_outfit(Outfit::Sheep)?)
 }
 
 fn export_poses(r: &Rig) -> Result<()> {
@@ -170,7 +176,11 @@ fn export_poses(r: &Rig) -> Result<()> {
         for _ in 0..(t * brain::FPS) as usize {
             p.step(r);
         }
-        cam.view.scale = if r.santa { 225. } else { 251. };
+        cam.view.scale = if r.outfit == Outfit::Santa {
+            225.
+        } else {
+            251.
+        };
         let mid = (p.drawing.bounds().0 + p.drawing.bounds().1) * 0.5;
         cam.view.origin = Vec2::new(256. - mid.x * cam.view.scale, 256. + mid.y * cam.view.scale);
         capture::save(
@@ -179,6 +189,63 @@ fn export_poses(r: &Rig) -> Result<()> {
             512,
             &cam.frame(&p.drawing)?,
         )?;
+    }
+    Ok(())
+}
+
+// Downsample in premultiplied alpha so the ink has no black fringe.
+// PNG stores straight alpha, including the frames inside the ICO.
+fn straight(image: image::RgbaImage) -> Vec<u8> {
+    let mut pixels = image.into_raw();
+    for rgba in pixels.as_chunks_mut::<4>().0 {
+        let a = u16::from(rgba[3]);
+        if a > 0 && a < 255 {
+            for channel in &mut rgba[..3] {
+                *channel = ((u16::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    pixels
+}
+
+/// Refresh assets/skins after changing the outfit models or their shaders.
+#[test]
+#[ignore]
+fn export_skin_previews() -> Result<()> {
+    use image::{
+        RgbaImage,
+        imageops::{FilterType, resize},
+    };
+
+    let root = PathBuf::from(std::env::var("MIGU_OUT").unwrap_or_else(|_| "assets/skins".into()));
+    std::fs::create_dir_all(&root)?;
+    for (name, rig, angle, steps) in [
+        ("default", Rig::load()?, 0.035, 24),
+        ("santa", Rig::for_outfit(Outfit::Santa)?, -0.035, 31),
+        ("sheep", Rig::for_outfit(Outfit::Sheep)?, 0.035, 24),
+    ] {
+        let mut pet = Pet::new(&rig, 987654321, View::new(1024, 704, 1.).limits());
+        pet.brain.manual = true;
+        pet.brain.enter(Stand);
+        pet.brain.view_angle = Some(angle);
+        for _ in 0..steps {
+            pet.step(&rig);
+        }
+        if rig.outfit == Outfit::Sheep {
+            // Show the resting smile even if a greeting starts during the pose.
+            pet.drawing.speech = 0.;
+        }
+        let (lo, hi) = pet.drawing.bounds();
+        let mut camera = capture::Camera::new(&rig, 960, 960, 1.)?;
+        camera.view.paper = wgpu::Color::TRANSPARENT;
+        // Leave an even, card-friendly breathing room around every garment.
+        camera.view.scale = 730. / (hi - lo).max_element();
+        let center = (lo + hi) * 0.5;
+        camera.view.origin = Vec2::splat(480.) - camera.view.screen(center) + camera.view.origin;
+        let portrait = RgbaImage::from_raw(960, 960, camera.frame(&pet.drawing)?).unwrap();
+        let portrait = resize(&portrait, 320, 320, FilterType::Lanczos3);
+        let pixels = straight(portrait);
+        capture::save(root.join(format!("{name}.png")), 320, 320, &pixels)?;
     }
     Ok(())
 }
@@ -229,20 +296,6 @@ fn export_icon() -> Result<()> {
     camera.view.scale = 975. / (hi - lo).max_element();
     camera.view.origin =
         Vec2::splat(512.) - camera.view.screen((lo + hi) * 0.5) + camera.view.origin;
-    // Downsample in premultiplied alpha so the ink has no black fringe.
-    // PNG stores straight alpha, including the frames inside the ICO.
-    let straight = |image: RgbaImage| {
-        let mut pixels = image.into_raw();
-        for rgba in pixels.as_chunks_mut::<4>().0 {
-            let a = u16::from(rgba[3]);
-            if a > 0 && a < 255 {
-                for channel in &mut rgba[..3] {
-                    *channel = ((u16::from(*channel) * 255 + a / 2) / a).min(255) as u8;
-                }
-            }
-        }
-        pixels
-    };
     let portrait = RgbaImage::from_raw(1024, 1024, camera.frame(d)?).unwrap();
     let mut frames = Vec::new();
     for size in [16, 20, 24, 32, 40, 48, 64, 96, 128, 256] {
@@ -1638,4 +1691,69 @@ fn record_desktop() -> Result<()> {
         assert!(seen.contains(&act), "{act:?} is missing from {seen:?}");
     }
     Ok(())
+}
+
+/// Run through the local midnight without changing the computer's clock.
+#[test]
+#[ignore]
+fn record_new_year() -> Result<()> {
+    use std::io::Write;
+    let root = PathBuf::from(std::env::var("MIGU_OUT")?);
+    std::fs::create_dir_all(&root)?;
+    let silent = root.join("countdown-video.mp4");
+    let mut encoder = video_encoder(&silent, "960x800", "30")?;
+    let mut pipe = encoder.stdin.take().unwrap();
+    let mut rig = Rc::new(Rig::load()?);
+    let mut wardrobe = Wardrobe::default();
+    let mut look = Appearance::default();
+    let mut cam = capture::Camera::new(&rig, 960, 800, 1.)?;
+    cam.view.scale = 224.;
+    cam.view.origin = Vec2::new(480., 741.);
+    let mut p = Pet::new(&rig, 987654321, cam.view.limits());
+    let mut player = audio::Player::new(voice::RATE);
+    let samples = voice::RATE as usize / 30;
+    let mut sound = vec![0f32; samples * 465];
+    let mut event = new_year::NewYear::default();
+    let mut sounds = new_year::Sounds::default();
+    for (i, block) in sound.chunks_exact_mut(samples).enumerate() {
+        let ms = (i * 1000 / 30) as i32 - 10_000;
+        let calendar = if ms < 0 {
+            let t = 60_000 + ms;
+            new_year::Calendar::at(2026, 12, 31, 23, 59, t / 1000, t % 1000)
+        } else {
+            new_year::Calendar::at(2027, 1, 1, 0, 0, ms / 1000, ms % 1000)
+        };
+        let target = calendar.prepare(&mut look, rig.outfit);
+        if wardrobe.target(rig.outfit) != target {
+            assert_eq!(i, 0);
+            wardrobe =
+                Wardrobe::prepare(target, &cam.renderer, wgpu::TextureFormat::Rgba8Unorm, [])?;
+        }
+        p.advance(&rig, 1. / 30., i as f32 / 30.);
+        let changed = wardrobe.dress(look.outfit, &mut p, &mut rig, &mut cam.renderer);
+        assert_eq!(changed, ms == 0);
+        assert_eq!(
+            rig.outfit,
+            if ms < 0 {
+                Outfit::Default
+            } else {
+                Outfit::Sheep
+            }
+        );
+        event.advance(calendar.event, &mut p, &mut sounds);
+        let frame = cam.record(|r, enc, target, view| {
+            r.paint(enc, target, view, &p.drawing);
+            if let Some(show) = &mut event.show {
+                show.paint(r, enc, target, view, &p.drawing);
+            }
+        })?;
+        if [0, 275, 300, 309].contains(&i) {
+            capture::save(root.join(format!("year-{i}.png")), 960, 800, &frame)?;
+        }
+        pipe.write_all(&frame)?;
+        player.render(block, 1, audio::Mix::from_pet(&p));
+    }
+    drop(pipe);
+    anyhow::ensure!(encoder.wait()?.success(), "encoder failed");
+    add_voice(&silent, &root.join("countdown.mp4"), &sound)
 }

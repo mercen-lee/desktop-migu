@@ -73,7 +73,11 @@ impl Pet {
         self.bell = Bell::default();
         self.live.points.resize(r.skin.len(), Vec3::ZERO);
         self.scratch.resize(r.skin.len(), Vec3::ZERO);
-        self.pose(r);
+        // Reskin the current pose. Resampling the idle clip here would erase
+        // the jump for one drawing, exactly when the new outfit appears.
+        self.simulate(r, 1);
+        self.publish();
+        self.effects.reposition(&self.brain, r, &mut self.drawing);
     }
 
     pub fn new(r: &Rig, seed: u64, limits: Vec2) -> Self {
@@ -347,7 +351,7 @@ impl Pet {
         self.voice.tick(&self.brain);
         self.frame += 1;
         self.sample(r);
-        let strike = if r.santa {
+        let strike = if r.has_bell() {
             self.bell
                 .tick(&self.brain, &self.cel.as_ref().unwrap().1, self.roll())
         } else {
@@ -369,6 +373,51 @@ impl Pet {
         self.publish();
         self.effects.reposition(&self.brain, r, &mut self.drawing);
     }
+    // Sample the fitting-room pose with the same cloth, hair and bell solvers.
+    // Blend the bones on the way in and out without advancing the desktop pet.
+    pub fn wardrobe_step(
+        &mut self,
+        r: &Rig,
+        desktop: &Pet,
+        progress: f32,
+        yaw_delta: f32,
+        turn: f32,
+        steps: usize,
+    ) {
+        let amount = ease(progress, 0.06, 0.80);
+        let facing = if turn > 0. && turn < 1. {
+            ease(progress, 0.16, 1.)
+        } else {
+            amount
+        };
+        self.brain.yaw = desktop.brain.yaw + yaw_delta * facing;
+        self.brain.view_angle = Some(self.brain.yaw);
+        self.brain.spin.angle = crate::brain::wrap(desktop.roll()) * (1. - amount);
+        self.simulated += steps;
+        let tick = self.simulated >= SUBSTEPS;
+        if tick {
+            self.simulated -= SUBSTEPS;
+            self.brain.tick();
+        }
+        self.sample(r);
+        let pose = &mut self.cel.as_mut().unwrap().1;
+        if amount < 1.
+            && let Some((_, source)) = &desktop.cel
+        {
+            pose.blend_from(source, 1. - amount);
+            if amount < 0.2 {
+                pose.face = source.face;
+            }
+        }
+        pose.wardrobe(r, progress, turn);
+        if tick && r.has_bell() {
+            self.bell.tick(&self.brain, pose, 0.);
+        }
+        self.simulate(r, steps);
+        self.publish();
+        crate::doodles::wardrobe_glints(&mut self.drawing, turn, progress);
+    }
+
     fn publish(&mut self) {
         self.drawing.copy_pose(&self.live);
         self.published_turn = self.posed_turn;
@@ -419,9 +468,7 @@ impl Pet {
             None
         };
         let stage = |mesh: &mut [Vec3]| {
-            if r.santa {
-                r.swing_bell(&g, mesh, self.bell.angle);
-            }
+            r.swing_bell(&g, mesh, self.bell.angle);
             view.stage_mesh(r, mesh);
             if let Some(pin) = mitts {
                 crate::contact::cuffs(r, mesh, pin.x);

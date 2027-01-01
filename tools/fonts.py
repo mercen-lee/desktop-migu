@@ -39,15 +39,22 @@ PAD = 48
 
 
 def characters(languages):
-    """The text of these languages in strings.rs, and nothing else."""
+    """Tutorial, per-pet menu and New Year countdown text."""
     source = (ROOT / "src/strings.rs").read_text()
     found = set()
     for language in languages:
         block = re.search(
             rf"Self::{language} => &Strings \{{(.*?)\n            \}}", source, re.S
         )
-        for text in re.findall(r'"([^"]*)"', block[1]):
+        steps = re.search(r"steps: \[(.*?)\],\n\s+remove:", block[1], re.S)[1]
+        fields = re.findall(
+            r'^\s*(?:remove|outfit|outfits|size):\s*(&\[[^\]]*\]|"[^"]*"),',
+            block[1],
+            re.M,
+        )
+        for text in re.findall(r'"([^"]*)"', steps + "\n".join(fields)):
             found.update(map(ord, text))
+    found.update(map(ord, "0123456789%!"))
     return found
 
 
@@ -96,7 +103,7 @@ def grown(mask, r):
     return inside(~mask) <= r
 
 
-def rounded(shape):
+def rounded(shape, thinnest):
     """Roll a disc along the middle of every stroke, as wide as it fits.
 
     A point in the middle touches two edges on opposite sides. On the way into
@@ -114,7 +121,7 @@ def rounded(shape):
         facing = np.minimum(facing, (a * b).sum(0) / np.maximum(length, 1e-6))
     out = np.zeros_like(shape)
     # No stroke is this thin. Only the very tip of a corner is.
-    middle = (facing < OPPOSITE) & (depth > 14)
+    middle = (facing < OPPOSITE) & (depth > thinnest)
     # Near a slanted corner a few points still pass. Any real stroke has edges
     # squarely opposite each other somewhere along its middle.
     lines, _ = ndimage.label(middle, np.ones((3, 3)))
@@ -198,7 +205,7 @@ def redraw(job):
     low = np.floor(points.min(0)) - PAD
     w, h = (np.ceil(points.max(0)) + PAD - low).astype(int)
     source = raster(lines, low, (h, w))
-    shape = rounded(source)
+    shape = rounded(source, 14)
     # Losing a dot or a stroke would spell another character.
     lost = inside(source & ~grown(shape, 1.0)).max()
     marks, count = ndimage.label(source)

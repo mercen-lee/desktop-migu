@@ -60,6 +60,7 @@ impl Company {
                 !s.hidden
                     && !s.fullscreen()
                     && s.leaving.is_none()
+                    && s.menu.is_none()
                     && s.desktop.as_ref().is_some_and(|d| !d.pressed && !d.carried)
             };
             if !available(a)
@@ -68,7 +69,12 @@ impl Company {
             {
                 return None;
             }
-            direction(&a.pet.brain, &b.pet.brain, reply)
+            direction(
+                &a.pet.brain,
+                &b.pet.brain,
+                b.view.scale / a.view.scale,
+                reply,
+            )
         }) else {
             return;
         };
@@ -106,14 +112,17 @@ impl Company {
     }
 }
 
-fn direction(from: &Brain, to: &Brain, reply: bool) -> Option<f32> {
-    let dx = to.x - from.x;
+fn direction(from: &Brain, to: &Brain, scale: f32, reply: bool) -> Option<f32> {
+    // Both views share the floor and screen centre. Express the gap in
+    // units of the pair's average size so the reply sees the same distance.
+    let unit = (1. + scale) * 0.5;
+    let dx = (to.x * scale - from.x) / unit;
     let ready = if reply {
         to.is_greeting()
     } else {
         to.can_greet()
     };
-    let level = (from.y - to.y).abs() <= 0.5;
+    let level = (from.y - to.y * scale).abs() <= 0.5 * unit;
     (from.can_greet() && ready && level && (1.15..=4.25).contains(&dx.abs())).then_some(dx)
 }
 
@@ -163,9 +172,9 @@ mod tests {
         group.changed(pair.len(), start);
         let mut tick = |ms, pair: &mut [Brain; 2]| {
             let now = start + Duration::from_millis(ms);
-            if let Some((who, dx)) =
-                group.choose(now, 2, |i, j, reply| direction(&pair[i], &pair[j], reply))
-            {
+            if let Some((who, dx)) = group.choose(now, 2, |i, j, reply| {
+                direction(&pair[i], &pair[j], 1., reply)
+            }) {
                 pair[who].greet(dx);
                 return Some(who);
             }
@@ -186,6 +195,19 @@ mod tests {
     }
 
     #[test]
+    fn neighbors_of_different_sizes_wave_toward_each_other_on_screen() {
+        let [mut small, mut large] = friends();
+        small.x = 4.;
+        large.x = 2.;
+        assert_eq!(direction(&small, &large, 2., false), None);
+        large.x = 3.5;
+        let dx = direction(&small, &large, 2., false).unwrap();
+        assert!(dx > 0.);
+        small.greet(dx);
+        assert_eq!(direction(&large, &small, 0.5, true), Some(-dx));
+    }
+
+    #[test]
     fn a_window_high_above_the_other_pet_is_not_a_neighbor() {
         let [mut a, b] = friends();
         a.set_ledges(
@@ -201,19 +223,19 @@ mod tests {
         assert!(a.catch_ledge(Vec2::new(-1., 3.), Vec2::new(-1., 1.)));
         a.enter(Action::Rest);
         assert!(a.can_greet() && b.can_greet());
-        assert!(direction(&a, &b, false).is_none());
+        assert!(direction(&a, &b, 1., false).is_none());
     }
 
     #[test]
     fn interruption_distance_and_removal_cancel_a_reply() {
         let [mut a, mut b] = friends();
         a.greet(2.);
-        assert!(direction(&b, &a, true).is_some());
+        assert!(direction(&b, &a, 1., true).is_some());
         b.x = 4.;
-        assert!(direction(&b, &a, true).is_none());
+        assert!(direction(&b, &a, 1., true).is_none());
         b.x = 1.;
         a.enter(Action::Hold);
-        assert!(direction(&b, &a, true).is_none());
+        assert!(direction(&b, &a, 1., true).is_none());
 
         let mut group = Company::default();
         let now = Instant::now();

@@ -9,6 +9,9 @@ use std::ops::Range;
 // normal by x changes the support function by exactly x. It therefore also
 // gives a lower stop from the real stockings, independent of pose and view.
 pub fn dress(r: &Rig, p: &mut [Vec3], seated: f32) {
+    if !r.has_skirt() {
+        return;
+    }
     let skirt = &p[r.parts[SKIRT].vertices.clone()];
     let hip = skirt.iter().copied().sum::<Vec3>() / skirt.len() as f32;
     for (side, sleeve) in SLEEVES.into_iter().enumerate() {
@@ -335,9 +338,9 @@ impl Contacts {
         for panel in [
             SKIRT, VEST, TIE, SLEEVES[0], SLEEVES[1], LEGS[0], BOOTS[0], TAILS[0],
         ] {
-            // The Santa belt hides the old ribbon. Its buried seam must not
+            // The other outfits hide the ribbon. Its buried seam must not
             // force the whole outfit back to the unsimulated pose every tick.
-            if !r.santa && self.overlaps(r, p, WAIST_RIBBON, panel) {
+            if r.outfit == Outfit::Default && self.overlaps(r, p, WAIST_RIBBON, panel) {
                 bad.push((WAIST_RIBBON, panel));
             }
         }
@@ -359,9 +362,21 @@ pub fn cuffs(r: &Rig, p: &mut [Vec3], center: f32) {
             v.x = center + side * thickness * thickness / (2. * thickness - h);
         }
     };
+    // Leave a rounded pocket for the swinging bell when the fleece cuffs meet.
+    let bell = (r.outfit == Outfit::Sheep).then(|| {
+        let ring = &p[r.parts[TIE].vertices.clone()];
+        ring.iter().copied().sum::<Vec3>() / ring.len() as f32
+    });
     for (id, side) in [(SLEEVES[0], 1.), (SLEEVES[1], -1.)] {
         for v in &mut p[r.parts[id].vertices.clone()] {
             flatten(v, side, 0.026);
+            if let Some(pos) = bell {
+                let d = *v - pos;
+                let gap = 0.074 - 5.8 * (d.y * d.y + d.z * d.z);
+                if gap > 0. && d.x * side < gap {
+                    v.x = pos.x + side * gap;
+                }
+            }
         }
     }
     for i in r.parts[SKIN].vertices.clone() {

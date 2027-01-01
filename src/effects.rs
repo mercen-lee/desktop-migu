@@ -40,7 +40,7 @@ impl Effects {
     pub fn reposition(&self, b: &Brain, r: &Rig, d: &mut Drawing) {
         self.art.paint(r, d, b);
     }
-    fn sound(&mut self, s: S, volume: f32, pitch: f32) {
+    pub(crate) fn sound(&mut self, s: S, volume: f32, pitch: f32) {
         self.cue.play(s, volume, pitch);
         self.age = 0;
     }
@@ -261,7 +261,7 @@ impl Effects {
                     self.art.pop(M::Love, side * alternating(n), 18);
                 }
             }
-            Delight if at(0.20) => {
+            Delight if b.countdown.is_none() && at(0.20) => {
                 self.sound(S::Twinkle, 0.86, 1.12);
                 self.art.pop(M::Love, -side, 19);
             }

@@ -39,7 +39,10 @@ pub enum Event {
     Resized,
     PointerMoved(Vec2),
     PointerLeft,
+    /// A vertical pointer-axis distance in logical pixels. Positive is down.
+    Scroll(f32),
     Button(bool),
+    ContextMenu,
     Closed,
 }
 
@@ -78,6 +81,24 @@ fn pixels_per_unit(scale: f64) -> f32 {
 
 fn offset(origin: PhysicalPosition<i32>) -> Vec2 {
     Vec2::new(origin.x as f32, origin.y as f32)
+}
+
+// AppKit positions a new window in points. On Windows and X11 an offset
+// belongs to the parent's DPI, even when the new window starts on another display.
+pub fn panel_position(origin: PhysicalPosition<i32>, dpi: f64, at: Vec2) -> Position {
+    if cfg!(target_os = "macos") {
+        let p = origin.to_logical::<f64>(dpi);
+        LogicalPosition::new(p.x + f64::from(at.x), p.y + f64::from(at.y)).into()
+    } else {
+        let p = offset(origin) + at * dpi as f32;
+        PhysicalPosition::new(p.x.round() as i32, p.y.round() as i32).into()
+    }
+}
+
+pub fn panel_offset(parent: &Window, window: &Window) -> Option<Vec2> {
+    let ratio = pixels_per_unit(parent.scale_factor()) / pixels_per_unit(window.scale_factor());
+    let p = offset(window.inner_position().ok()?) * ratio;
+    Some((p - offset(parent.inner_position().ok()?)) / parent.scale_factor() as f32)
 }
 
 impl WorkArea {
@@ -237,7 +258,7 @@ pub fn requested() -> bool {
 #[cfg(target_os = "linux")]
 pub use linux::{launch_count, shell, start_over, x11_adapter, x11_opaque_alpha};
 #[cfg(target_os = "macos")]
-pub use macos::join_all_spaces;
+pub use macos::{BorrowedFocus, join_all_spaces};
 #[cfg(windows)]
 pub use windows::{DisplayGpu, brand, display_adapter, give_way, identify};
 
@@ -410,27 +431,45 @@ impl Desktop {
             .with_window_level(WindowLevel::AlwaysOnTop)
     }
 
-    /// The tutorial opens in an ordinary window, with the system's own frame.
-    pub fn lesson(&self, attrs: WindowAttributes, size: Vec2) -> WindowAttributes {
-        let dpi = self.area().scale;
-        let area: LogicalSize<f64> = self.area().size.to_logical(dpi);
-        let corner: LogicalPosition<f64> = self.area().origin.to_logical(dpi);
-        // Leave room for the title bar on a small screen.
-        let w = f64::from(size.x).min(area.width - 16.);
-        let h = f64::from(size.y).min(area.height - 48.);
+    /// Keep the tutorial and wardrobe on the same display as their pet.
+    pub fn panel(
+        &self,
+        attrs: WindowAttributes,
+        size: Vec2,
+        position: Option<Vec2>,
+    ) -> WindowAttributes {
+        let area = self.area();
+        let bounds = area.size.to_logical::<f32>(area.scale);
+        let bounds = Vec2::new(bounds.width, bounds.height);
+        let size = size.min((bounds - 16.).max(Vec2::ONE));
+        let room = (bounds - size).max(Vec2::ZERO);
+        let at = position.map_or((room * Vec2::new(0.5, 0.4)).floor(), |p| {
+            p.clamp(Vec2::ZERO, room)
+        });
+        Self::panel_frame(
+            attrs
+                .with_inner_size(LogicalSize::new(size.x, size.y))
+                .with_position(panel_position(area.origin, area.scale, at)),
+        )
+    }
+
+    pub fn panel_frame(attrs: WindowAttributes) -> WindowAttributes {
         let attrs = attrs
-            .with_inner_size(LogicalSize::new(w, h))
-            .with_position(LogicalPosition::new(
-                corner.x + ((area.width - w) * 0.5).floor(),
-                corner.y + ((area.height - h) * 0.4).floor(),
-            ))
             .with_resizable(false)
+            .with_decorations(false)
+            .with_transparent(true)
             // Windows can otherwise still blow it up to the whole screen.
             .with_enabled_buttons(WindowButtons::CLOSE | WindowButtons::MINIMIZE);
         #[cfg(target_os = "macos")]
         let attrs = {
             use winit::platform::macos::WindowAttributesExtMacOS;
-            attrs.with_accepts_first_mouse(true)
+            // The system would cast it from a stale, square shape.
+            attrs.with_accepts_first_mouse(true).with_has_shadow(false)
+        };
+        #[cfg(windows)]
+        let attrs = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs.with_no_redirection_bitmap(true)
         };
         attrs
     }
@@ -662,12 +701,20 @@ pub fn view(w: u32, h: u32, dpi: f32, zoom: f32) -> View {
     let scale = (104. * dpi * zoom)
         .min(w as f32 / 2.75)
         .min(h as f32 * 0.38);
-    View {
+    let mut view = View {
         size: [w, h],
         scale,
-        origin: Vec2::new(w as f32 * 0.5, h as f32 - 3. * dpi),
+        origin: Vec2::new(w as f32 * 0.5, h as f32),
         paper: wgpu::Color::TRANSPARENT,
-    }
+    };
+    // Windows' work area ends exactly at the taskbar. Rest the outside
+    // edge of the ink there, including after a size or DPI change.
+    view.origin.y -= if cfg!(windows) {
+        view.ink_radius() * scale
+    } else {
+        3. * dpi
+    };
+    view
 }
 
 /// Carry her from one window to another without moving her on screen. `at` is
@@ -747,6 +794,24 @@ mod tests {
             #[cfg(target_os = "macos")]
             top: 0.,
         }
+    }
+
+    #[test]
+    fn the_wardrobe_uses_the_parent_display_scale_and_origin() {
+        let corner = PhysicalPosition::new(-2560, 360);
+        let position = panel_position(corner, 2., Vec2::new(210., 50.));
+        // The new window may start at 100% before it reaches the 200% display.
+        let initial = position.to_physical::<i32>(1.);
+        let expected = if cfg!(target_os = "macos") {
+            PhysicalPosition::new(-1070, 230)
+        } else {
+            PhysicalPosition::new(-2140, 460)
+        };
+        assert_eq!(initial, expected);
+        assert_eq!(
+            position.to_physical::<i32>(2.),
+            PhysicalPosition::new(-2140, 460)
+        );
     }
 
     #[test]

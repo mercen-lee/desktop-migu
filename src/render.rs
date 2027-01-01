@@ -1,6 +1,7 @@
 use crate::doodles::{CAPACITY, InstanceData, Sprite};
-use crate::rig::{Fabric, HEIGHT, Hit, Rig};
+use crate::rig::{Fabric, HEIGHT, Hit, Outfit, Rig};
 use glam::{Vec2, Vec3};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::{util::DeviceExt, *};
 pub struct View {
@@ -22,6 +23,10 @@ impl View {
     }
     pub fn limits(&self) -> Vec2 {
         self.origin / self.scale
+    }
+    /// Outline radius in world units, with a minimum of 0.75 screen pixels.
+    pub fn ink_radius(&self) -> f32 {
+        0.0108_f32.max(0.75 / self.scale)
     }
     pub fn world(&self, p: Vec2) -> Vec2 {
         (p - self.origin) * Vec2::new(1., -1.) / self.scale
@@ -200,6 +205,15 @@ pub async fn adapter(
         .await
 }
 
+pub fn device_descriptor(adapter: &Adapter) -> DeviceDescriptor<'static> {
+    let mut descriptor = DeviceDescriptor::default();
+    // The default DX12 heaps leave most of a small overlay's reservation unused.
+    if cfg!(windows) && adapter.get_info().backend == Backend::Dx12 {
+        descriptor.memory_hints = MemoryHints::MemoryUsage;
+    }
+    descriptor
+}
+
 /// EGL fallback for older X11 drivers and failed Vulkan window configuration.
 #[cfg(target_os = "linux")]
 pub fn gl_adapter(instance: &Instance, surface: &Surface<'_>) -> Option<Adapter> {
@@ -296,6 +310,7 @@ pub fn pass<'a>(
 pub struct Renderer {
     pub d: Device,
     pub q: Queue,
+    prints: [TextureView; 2],
     uniforms: Buffer,
     group: BindGroup,
     tile: Tile,
@@ -320,7 +335,45 @@ pub struct Renderer {
     count: u32,
 }
 impl Renderer {
+    /// A model can cross devices, but its immutable prints can only be
+    /// shared on the final device selected for this window.
+    pub fn for_window<'a>(
+        d: Device,
+        q: Queue,
+        outfit: Outfit,
+        format: TextureFormat,
+        peers: impl IntoIterator<Item = (&'a Rc<Rig>, &'a Self)>,
+    ) -> anyhow::Result<(Rc<Rig>, Self)> {
+        let mut model = None;
+        for (rig, peer) in peers {
+            if rig.outfit != outfit {
+                continue;
+            }
+            if peer.d == d {
+                let renderer = Self::build(d, q, rig, format, Some(peer.prints.clone()));
+                return Ok((rig.clone(), renderer));
+            }
+            model = Some(rig);
+        }
+        let rig = match model {
+            Some(rig) => rig.clone(),
+            None => Rc::new(Rig::for_outfit(outfit)?),
+        };
+        let renderer = Self::new(d, q, &rig, format);
+        Ok((rig, renderer))
+    }
+
     pub fn new(d: Device, q: Queue, rig: &Rig, format: TextureFormat) -> Self {
+        Self::build(d, q, rig, format, None)
+    }
+
+    fn build(
+        d: Device,
+        q: Queue,
+        rig: &Rig,
+        format: TextureFormat,
+        prints: Option<[TextureView; 2]>,
+    ) -> Self {
         let buf = |usage, contents: &[u8]| {
             d.create_buffer_init(&util::BufferInitDescriptor {
                 label: None,
@@ -390,10 +443,8 @@ impl Renderer {
             min_filter: FilterMode::Linear,
             ..Default::default()
         });
-        let prints: Vec<_> = rig
-            .images
-            .iter()
-            .map(|p| {
+        let prints = prints.unwrap_or_else(|| {
+            rig.images.each_ref().map(|p| {
                 let t = d.create_texture_with_data(
                     &q,
                     &TextureDescriptor {
@@ -415,7 +466,7 @@ impl Renderer {
                 );
                 t.create_view(&Default::default())
             })
-            .collect();
+        });
         let mut entries = vec![
             BindGroupEntry {
                 binding: 0,
@@ -483,7 +534,15 @@ impl Renderer {
                 fragment: Some(FragmentState {
                     module: shader,
                     entry_point: Some(fs),
-                    compilation_options: Default::default(),
+                    compilation_options: PipelineCompilationOptions {
+                        constants: if fs == "face_flats" && rig.outfit == crate::rig::Outfit::Sheep
+                        {
+                            &[("sheep_mouth", 1.)]
+                        } else {
+                            &[]
+                        },
+                        ..Default::default()
+                    },
                     targets: &targets,
                 }),
                 multiview: None,
@@ -578,6 +637,7 @@ impl Renderer {
         Self {
             d,
             q,
+            prints,
             stickers,
             doodles,
             uniforms,
@@ -652,7 +712,7 @@ impl Renderer {
             self.prepared_pose = None;
             self.tile = Tile::new(&self.d, &self.tile_layout, &self.seam_layout, edge);
         }
-        let line = 0.0108_f32.max(0.75 / view.scale);
+        let line = view.ink_radius();
         let data = [
             [center.x, center.y, pixel.x, pixel.y],
             [view.scale, span, line, drawing.phase],
@@ -788,5 +848,83 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.stickers.slice(..));
             pass.draw(0..6, 0..n as u32);
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::{Wardrobe, pet::Pet, tests::capture::Camera};
+
+    const FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
+
+    #[test]
+    fn windows_keep_independent_poses_and_share_only_the_same_outfit() -> anyhow::Result<()> {
+        let mut rig = Rc::new(Rig::load()?);
+        let mut camera = Camera::new(&rig, 320, 240, 1.)?;
+        let mut pet = Pet::new(&rig, 17, camera.view.limits());
+        let before = camera.frame(&pet.drawing)?;
+        let first = &camera.renderer;
+        let mut wardrobe = Wardrobe::prepare(Outfit::Sheep, first, FORMAT, [])?;
+        let (sheep, pending) = wardrobe.next.as_deref().unwrap();
+        assert_ne!(pending.prints, first.prints);
+
+        // A window opening during the countdown can use either outfit.
+        let open = |outfit| {
+            Renderer::for_window(
+                first.d.clone(),
+                first.q.clone(),
+                outfit,
+                FORMAT,
+                wardrobe.outfits(&rig, first),
+            )
+        };
+        let (same, sibling) = open(Outfit::Default)?;
+        assert!(Rc::ptr_eq(&rig, &same));
+        assert_eq!(sibling.prints, first.prints);
+        assert_ne!(sibling.positions, first.positions);
+        assert_ne!(sibling.uniforms, first.uniforms);
+        assert_ne!(sibling.tile.paint, first.tile.paint);
+        let (other, ready) = open(Outfit::Sheep)?;
+        assert!(Rc::ptr_eq(sheep, &other));
+        assert_eq!(ready.prints, pending.prints);
+
+        // Losing the original owner must not change either rendered frame.
+        camera.renderer = sibling;
+        assert!(camera.frame(&pet.drawing)? == before);
+        assert!(wardrobe.dress(Outfit::Sheep, &mut pet, &mut rig, &mut camera.renderer));
+        let after = camera.frame(&pet.drawing)?;
+        assert!(after != before);
+        camera.renderer = ready;
+        assert!(camera.frame(&pet.drawing)? == after);
+        Ok(())
+    }
+
+    #[test]
+    fn another_device_reuses_the_model_but_uploads_its_own_prints() -> anyhow::Result<()> {
+        let instance = Instance::default();
+        let device = || {
+            let adapter = pollster::block_on(adapter(&instance, None))?;
+            anyhow::Ok(pollster::block_on(
+                adapter.request_device(&device_descriptor(&adapter)),
+            )?)
+        };
+        let (d, q) = device()?;
+        let (rig, first) = Renderer::for_window(d, q, Outfit::Santa, FORMAT, [])?;
+        let (d, q) = device()?;
+        let (shared, second) = Renderer::for_window(d, q, Outfit::Santa, FORMAT, [(&rig, &first)])?;
+        assert_ne!(first.d, second.d);
+        assert!(Rc::ptr_eq(&rig, &shared));
+        assert_ne!(first.prints, second.prints);
+
+        // A match on another device must not hide a later local match.
+        let next = Wardrobe::prepare(
+            Outfit::Santa,
+            &second,
+            FORMAT,
+            [(&rig, &first), (&shared, &second)],
+        )?;
+        assert_eq!(next.next.unwrap().1.prints, second.prints);
+        Ok(())
     }
 }

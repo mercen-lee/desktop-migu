@@ -8,7 +8,7 @@ use crate::{
     pet::Pet,
     rig::{self, Rig},
     strings::Language,
-    tutorial::Tutorial,
+    tutorial::{Frame, Tutorial},
 };
 use anyhow::Result;
 use glam::Vec2;
@@ -19,7 +19,7 @@ const DT: f32 = 1. / 60.;
 const SCREEN: [u32; 2] = [1440, 860];
 
 fn card(dpi: f32) -> Card {
-    Card::new((SIZE * dpi).to_array().map(|x| x as u32), dpi)
+    Card::new((SIZE * dpi).to_array().map(|x| x as u32), dpi, true)
 }
 
 fn rig() -> &'static Rig {
@@ -306,7 +306,7 @@ fn changing_the_world_origin_never_moves_her_on_screen() {
 }
 
 #[test]
-fn the_window_shows_her_desktop_size_with_its_edge_as_the_floor() {
+fn the_window_shows_her_desktop_size_with_its_outline_as_the_floor() {
     for (size, dpi) in [
         ([1440, 860], 1.),
         ([2880, 1720], 2.),
@@ -318,10 +318,44 @@ fn the_window_shows_her_desktop_size_with_its_edge_as_the_floor() {
         let view = card.view(&home);
         let [w, h] = view.size.map(|x| x as f32);
         assert_eq!(view.scale, home.scale);
-        assert!((h - 2. * dpi..h).contains(&view.origin.y));
+        assert!((h - 3. * dpi..h).contains(&view.origin.y));
         let l = card.limits(&view);
         let (lo, hi) = (view.screen(Vec2::new(-l.x, l.y)), view.screen(l));
         assert!(lo.x > 0. && hi.x < w && lo.y > 100. * dpi);
+    }
+}
+
+// The window draws its own frame, so a click has to reach the right part of it.
+#[test]
+fn her_own_frame_closes_and_moves_the_window() {
+    for dpi in [1., 1.5, 2.] {
+        let mut p = Player::new(3);
+        let device = pollster::block_on(async {
+            let adapter = crate::render::adapter(&wgpu::Instance::default(), None).await?;
+            anyhow::Ok(adapter.request_device(&Default::default()).await?)
+        });
+        let guide = Guide::new(
+            &device.unwrap().0,
+            TextureFormat::Rgba8Unorm,
+            Language::Korean,
+        );
+        let mut tutorial = Tutorial::new(Lesson::new(&mut p.pet), guide, card(dpi));
+        let at = |x: f32, y: f32| Vec2::new(x, y) * dpi;
+        let cross = at(SIZE.x - 32., 32.);
+        let words = at(200., 90.);
+        let stage = at(200., 300.);
+        assert_eq!(tutorial.button(cross, true), Frame::Taken);
+        assert_eq!(tutorial.button(cross, false), Frame::Close);
+        // Letting go elsewhere takes it back, and so does pressing elsewhere.
+        assert_eq!(tutorial.button(cross, true), Frame::Taken);
+        assert_eq!(tutorial.button(stage, false), Frame::Taken);
+        assert_eq!(tutorial.button(stage, true), Frame::Pass);
+        assert_eq!(tutorial.button(cross, false), Frame::Pass);
+        assert_eq!(tutorial.button(words, true), Frame::Drag);
+        // The system's own frame needs none of this.
+        tutorial.card = Card::new([1024, 704], dpi, false);
+        assert_eq!(tutorial.button(at(992., 32.), true), Frame::Pass);
+        assert_eq!(tutorial.button(words, true), Frame::Pass);
     }
 }
 

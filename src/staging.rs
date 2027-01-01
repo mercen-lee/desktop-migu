@@ -105,7 +105,7 @@ impl Direction {
                 for j in part.vertices.clone() {
                     points[j].z += shift * (1. - ease(r.skin[j].stocking_height, 0.185, 0.4));
                 }
-            } else if i == SKIRT || i == WAIST_RIBBON {
+            } else if r.has_skirt() && (i == SKIRT || i == WAIST_RIBBON) {
                 // Keep the lower pleats in the same frame as the shoes when
                 // seated. Only the waistband follows the chest correction.
                 for j in part.vertices.clone() {
@@ -220,7 +220,7 @@ pub fn ground(
             }
         }
     }
-    if sit > 0. {
+    if sit > 0. && r.has_skirt() {
         settle_hem(r, points, floor, sit);
     }
     // Let the swing foot clear the ground during a stride. At rest, take up

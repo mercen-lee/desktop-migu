@@ -7,6 +7,7 @@ use std::{collections::HashMap, ops::Range};
 
 const MODEL: &[u8] = include_bytes!("../assets/models/miku-plush.glb");
 const SANTA: &[u8] = include_bytes!("../assets/models/santa.glb");
+const SHEEP: &[u8] = include_bytes!("../assets/models/sheep.glb");
 const HAT: usize = 9;
 // Reference dimensions for interactions and framing. The GLB supplies the pose scales.
 pub const HEAD_SCALE: f32 = 1.14;
@@ -27,6 +28,13 @@ pub const BOOTS: [usize; 2] = [16, 17];
 pub const SKIN: usize = 18;
 pub const SLEEVES: [usize; 2] = [19, 20];
 pub const WAIST_RIBBON: usize = 21;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outfit {
+    Default,
+    Santa,
+    Sheep,
+}
 
 pub fn bounds(points: &[Vec3]) -> (Vec2, Vec2) {
     points.iter().fold(
@@ -147,9 +155,10 @@ struct Leg {
 }
 
 pub struct Rig {
-    pub santa: bool,
+    pub outfit: Outfit,
     bell_pin: Option<Vec3>,
     legs: [Leg; 2],
+    neckline: Vec<(usize, f32)>,
     pub rest: Pose,
     pub order: Vec<usize>,
     pub parent: Vec<Option<usize>>,
@@ -191,16 +200,18 @@ fn decode(data: &[u8]) -> Result<Picture> {
 }
 impl Rig {
     pub fn load() -> Result<Self> {
-        Self::read_model(None)
+        Self::read_model(Outfit::Default, None)
     }
-    pub fn for_christmas(santa: bool) -> Result<Self> {
-        if !santa {
-            return Self::load();
-        }
-        let outfit = gltf::Gltf::from_slice(SANTA)?;
-        Self::read_model(Some(&outfit))
+    pub fn for_outfit(outfit: Outfit) -> Result<Self> {
+        let bytes = match outfit {
+            Outfit::Default => return Self::load(),
+            Outfit::Santa => SANTA,
+            Outfit::Sheep => SHEEP,
+        };
+        let suit = gltf::Gltf::from_slice(bytes)?;
+        Self::read_model(outfit, Some(&suit))
     }
-    fn read_model(outfit: Option<&gltf::Gltf>) -> Result<Self> {
+    fn read_model(outfit: Outfit, suit: Option<&gltf::Gltf>) -> Result<Self> {
         let doc = gltf::Gltf::from_slice(MODEL)?;
         let bin = doc.blob.as_deref().context("No binary section")?;
         let read = |_: gltf::Buffer<'_>| Some(bin);
@@ -262,7 +273,7 @@ impl Rig {
         // wardrobe shares the plush rig and clips, independent of export order.
         let mut panels = HashMap::new();
         let mut bell_pin = None;
-        if let Some(suit) = outfit {
+        if let Some(suit) = suit {
             let bytes = suit.blob.as_deref().context("Missing wardrobe data")?;
             for mesh in suit.meshes() {
                 let props: serde_json::Value = serde_json::from_str(
@@ -284,7 +295,7 @@ impl Rig {
             }
             ensure!(
                 bell_pin.is_some() && panels.contains_key(&VEST),
-                "Incomplete Santa outfit"
+                "Incomplete {outfit:?} outfit"
             );
         }
         let panel = |part: usize| -> Result<_> {
@@ -307,6 +318,8 @@ impl Rig {
             decode(&bin[view.offset()..view.offset() + view.length()])
         };
         let images = [print(FACE)?, print(VEST)?];
+        let mut neckline = Vec::new();
+        let collar = [ids["Chest"], ids["Neck"]];
         let (mut fabric, mut skin, mut indices, mut parts) = (vec![], vec![], vec![], vec![]);
         for part in 0..doc.meshes().len() {
             let (m, bin) = panel(part)?;
@@ -403,6 +416,19 @@ impl Rig {
                         print_uv,
                         print_style,
                     });
+                    // As the head slides back to clear the raised cuffs, let
+                    // the chin and hair follow without stretching the collar.
+                    if outfit == Outfit::Sheep && matches!(part, FACE | CAP) {
+                        let mut weight = 0.;
+                        for (joint, amount) in j.into_iter().zip(w) {
+                            if collar.contains(&joints[joint as usize].0) {
+                                weight += amount;
+                            }
+                        }
+                        if weight > 0. {
+                            neckline.push((skin.len(), 0.72 * weight));
+                        }
+                    }
                     skin.push(Weight {
                         bind: p.into(),
                         stocking_height: knee.as_mut().and_then(Iterator::next).unwrap_or_default(),
@@ -512,7 +538,8 @@ impl Rig {
             }
         });
         Ok(Self {
-            santa: outfit.is_some(),
+            outfit,
+            neckline,
             bell_pin,
             legs,
             rest,
@@ -587,9 +614,15 @@ impl Rig {
             p.nodes[dst].r = self.rest.nodes[dst].r * Quat::IDENTITY.slerp(delta, weight);
         }
     }
+    pub fn has_bell(&self) -> bool {
+        self.bell_pin.is_some()
+    }
+    pub fn has_skirt(&self) -> bool {
+        // The pajamas use this panel for a puff tail sewn to the hips.
+        self.outfit != Outfit::Sheep
+    }
     pub fn swing_bell(&self, g: &[Mat4], points: &mut [Vec3], angle: f32) {
-        // The top ring of the Santa panel is sewn to the chest. Swing both
-        // the shell and its clapper around that pin, in the plane of the cape.
+        // Swing the whole ornament around the pin sewn to the chest.
         let Some(anchor) = self.bell_pin else { return };
         let bell = self.parts[TIE].vertices.clone();
         let (node, inv) = self.joints[self.skin[bell.start].joints[0] as usize];
@@ -637,6 +670,16 @@ impl Rig {
                     }
                 }
                 out[i] = sum;
+            }
+        }
+        if !self.neckline.is_empty() {
+            let head = self.id("Head");
+            let slide = g[self.parent[head].unwrap()]
+                .transform_vector3(p.nodes[head].p - self.rest.nodes[head].p);
+            if slide.length_squared() > 1e-8 {
+                for &(i, weight) in &self.neckline {
+                    out[i] += slide * weight;
+                }
             }
         }
         // Correct the blend between the two rotating bones in each stocking.
@@ -690,10 +733,10 @@ impl Rig {
             pts[ids[2] as usize],
         ]
     }
-    // The Christmas belt replaces the side ribbon. Keep the ribbon's contact
+    // Only the default outfit shows the side ribbon. Keep its contact
     // geometry for posing, but exclude it from drawing and picking.
     pub fn visible_indices(&self) -> &[u32] {
-        if self.santa {
+        if self.outfit != Outfit::Default {
             &self.indices[..self.parts[WAIST_RIBBON].indices.start]
         } else {
             &self.indices
@@ -704,6 +747,12 @@ impl Rig {
         self.pick_near(p, q, 0.)
     }
     pub fn pick_near(&self, p: &[Vec3], q: Vec2, radius: f32) -> Option<Hit> {
+        // The sheep ears occupy the two hair-tie panels next to the hood.
+        let headwear = match self.outfit {
+            Outfit::Default => VEST..VEST,
+            Outfit::Santa => HAT..VEST,
+            Outfit::Sheep => 7..VEST,
+        };
         let mut best = radius * radius;
         let mut near = f32::NEG_INFINITY;
         let mut hit = None;
@@ -774,11 +823,7 @@ impl Rig {
                     near = depth;
                     hit = Some(Hit {
                         // Stroking the hat is still a pat on the head.
-                        part: if self.santa && (HAT..VEST).contains(&part) {
-                            CAP
-                        } else {
-                            part
-                        },
+                        part: if headwear.contains(&part) { CAP } else { part },
                         pos,
                         tri,
                         bary,

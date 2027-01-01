@@ -121,4 +121,42 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn countdown_digits_and_exclamation_mark_are_available_in_every_locale() {
+        for language in Language::ALL {
+            let map = font(language, Weight::Bold).charmap();
+            for c in "0123456789!".chars() {
+                assert_ne!(map.map(c), 0, "{language:?} {c:?}. Run tools/fonts.py");
+            }
+        }
+    }
+
+    #[test]
+    fn pet_menu_captions_fit_the_panel() {
+        for language in Language::ALL {
+            let strings = language.strings();
+            let check = |weight, size, text: &str, width| {
+                let map = font(language, weight).charmap();
+                for c in text.chars() {
+                    assert_ne!(map.map(c), 0, "{language:?} {c:?}. Run tools/fonts.py");
+                }
+                let label = line(language, weight, size, text);
+                assert!(
+                    label.width <= width && label.height < 28,
+                    "{language:?}: {text}"
+                );
+            };
+            for action in [strings.outfit, strings.size, strings.remove] {
+                check(Weight::Medium, 16., action, 168);
+            }
+            check(Weight::Bold, 20., strings.outfit, 200);
+            for text in strings.outfits {
+                check(Weight::Medium, 14., text, 110);
+            }
+            for percent in crate::settings::SIZES {
+                check(Weight::Medium, 16., &format!("{percent}%"), 50);
+            }
+        }
+    }
 }

@@ -21,6 +21,7 @@ const skin=vec3(1.,0.947,0.928);
 const lip_ink=vec3(215.,109.,134.)/255.;
 const lip_fill=vec3(255.,181.,192.)/255.;
 const lip_width=9.;
+override sheep_mouth: bool = false;
 struct Panel {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -96,11 +97,23 @@ fn mouth_print(base:vec3<f32>,p:vec2<f32>,mode:u32,voice:f32,aa:f32)->vec3<f32>{
         // The angry mouth is the same triangle turned upside down. At rest
         // only its two sloping sides are visible, each one stitch wide.
         let angry=mode==3u;
-        let q=select(p,-p-vec2(0.,2.),angry);
-        let w=select(27.+8.*voice,54.-10.*voice,angry);
-        let h=select(23.+16.*voice,28.+14.*voice,angry);
+        var q=select(p,-p-vec2(0.,2.),angry);
+        var w=select(27.+8.*voice,54.-10.*voice,angry);
+        var h=select(23.+16.*voice,28.+14.*voice,angry);
+        let curl=select(0.,1.-smoothstep(0.025,0.42,voice),sheep_mouth && !angry);
+        if curl>0. {
+            // Widen the closing smile and bend each half into a shallow bow.
+            w=mix(w,60.,curl);
+            h*=1.-curl;
+            let t=min(abs(q.x)/w,1.);
+            q.y-=curl*(-19.+t*(54.*(1.-t)+2.));
+        }
         let side=dot(vec2(abs(q.x),q.y-h),normalize(vec2(2.*h,w)));
         dist=max(-q.y-h,side);
+        if curl>0. {
+            let end=max(abs(q.x)-w,0.);
+            dist=length(vec2(end,max(dist,0.)))+min(dist,0.)-6.6*curl;
+        }
         if angry {
             let chevron=smoothstep(-aa,aa,side+lip_width);
             coverage=mix(chevron,1.,smoothstep(0.015,0.16,voice));
@@ -214,7 +227,7 @@ struct GBuffer { @location(0) color:vec4<f32>, @location(1) surface:vec4<f32> };
 // Keep the expression shader out of the pipeline for the rest of the fabric.
 @fragment fn face_flats(v:Panel)->GBuffer{
     var c:vec3<f32>;
-    if all(frame.face==vec4(0.)) && frame.hair.z==0. && all(frame.motion.zw==vec2(0.)) {
+    if !sheep_mouth && all(frame.face==vec4(0.)) && frame.hair.z==0. && all(frame.motion.zw==vec2(0.)) {
         c=textureSampleLevel(faceprint,cloth,v.print_uv,0.).rgb;
     } else {
         c=expression(v.uv,v.pos.xy);

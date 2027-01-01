@@ -32,19 +32,21 @@ The menu offers **Open Download Page** if the installed app lacks the publisher�
 | --- | --- |
 | Invite a friend | Launch the app again for each extra Migu. When two rest near each other on the same screen, they sometimes wave to each other. |
 | Try play habits (experimental) | Quit the app, then start it with `migu --play-habits`. Each Migu has her own small preference for standing or sitting after play. Recent games can gradually change it. With more than one Migu, only direct taps, lifts and pats made while pressing count. When you send one Migu home, only she forgets what she learned. When you quit the app, they all forget. |
-| Send one home | **Send One Home** appears in the tray when you have at least two. The last one to arrive goes home first. **Quit Migu** sends everyone home. |
+| Change her outfit | Right-click a Migu and select **Choose Outfit** to open the fitting room in a separate window. Click an outfit and she’ll twirl to show it off. |
+| Change her size | Right-click a Migu, open the **Change Size** submenu and pick 50%, 100%, 150% or 200%. |
+| Send her home | Right-click a Migu and choose **Send Home**. Sending the last Migu home closes the app. Choose **Quit Migu** in the tray to send everyone home at once. |
+| Move the fitting room | Drag the title bar or the preview. Each Migu remembers where you moved her fitting room until you quit the app. |
 | Give her a swing | Shake the cursor to call her, then move it gently from side to side once she grabs on. Click to let her drop. |
 | Turn off shake to call | Turn off **Settings → Shake mouse to call**. This applies to all Migus and stays off when you reopen the app. |
 | Move to another monitor | Pick her up and drag her across. She can also cross screens while hanging from your cursor. |
 | Sit on a window | Let go when her feet are just above the top edge. She moves with the window. |
-| Change her size | Choose 50%, 100%, 150% or 200% under **Settings → Size** in the menu bar or tray. |
 | Start at login | Turn on **Settings → Start on login**. Turn it off to stop launching at your next login. |
 | Cheer her up | Move the cursor back and forth in short strokes over her head. |
 | Mute or quit | Turn off **Settings → Sound effects** or choose **Quit Migu**. |
 
 On macOS, Windows and X11, Migu starts on the monitor you last carried her to, or on your primary monitor if that one is disconnected. If you disconnect her monitor, she moves to a remaining screen. On Wayland, the compositor chooses the display.
 
-All the Migus share a single tray icon, size and sound settings. Quit and reopen the app to start with one Migu at your last chosen size. The tutorial uses the default size so the instructions stay visible. In windowed mode, press `S` to cycle through the four sizes.
+Each Migu keeps her own outfit and size. The choices are saved by launch order, and a normal restart begins with one Migu. The tutorial uses the default size so the instructions stay visible. In windowed mode, right-click a Migu to open her menu, or press `S` to cycle the size of the Migu in that window. The shared tray still controls sound effects, shake to call, start on login and quitting the app.
 
 **Start on login** is off by default and applies to your account only. On Linux it controls the same XDG autostart entry as the installer’s `--autostart` option. If you added a startup command directly to your compositor configuration, remove it there.
 

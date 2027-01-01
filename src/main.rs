@@ -5,8 +5,8 @@ mod acting;
 mod appimage;
 mod audio;
 mod autostart;
+mod bitmap;
 mod brain;
-mod calendar;
 mod company;
 mod contact;
 mod desktop;
@@ -19,8 +19,10 @@ mod habits;
 mod instance;
 mod ledges;
 mod lesson;
+mod new_year;
 mod pet;
 mod physics;
+mod picker;
 mod render;
 #[cfg(target_os = "macos")]
 mod reopen;
@@ -43,12 +45,15 @@ mod voice;
 use anyhow::{Context, Result};
 use desktop::{Desktop, DisplayUse};
 use glam::Vec2;
-use guide::{Card, Guide};
+use guide::{
+    Card, Guide,
+    menu::{Action as MenuAction, Menu},
+};
 use lesson::Lesson;
 use pet::Pet;
 use render::{Renderer, View};
-use rig::Rig;
-use settings::Settings;
+use rig::{Outfit, Rig};
+use settings::{Appearance, Removal, Settings};
 use std::{
     rc::Rc,
     sync::Arc,
@@ -56,11 +61,11 @@ use std::{
 };
 use strings::Language;
 use tray::{Command, Proxy, Tray};
-use tutorial::Tutorial;
+use tutorial::{Frame, Tutorial};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalSize},
-    event::{ElementState, MouseButton, WindowEvent},
+    event::{ElementState, MouseButton, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, KeyCode, NamedKey},
     window::{Window, WindowId},
@@ -296,6 +301,14 @@ impl Pane {
     fn set_visible(&self, visible: bool) {
         self.target.set_visible(visible);
     }
+    fn show_on_desktop(&self) {
+        self.set_visible(true);
+        // An X11 window manager ignores the level of a window it has not seen.
+        #[cfg(target_os = "linux")]
+        if let Some(window) = self.winit_window() {
+            window.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+        }
+    }
     fn window_id(&self) -> Option<WindowId> {
         self.target.window_id()
     }
@@ -319,6 +332,65 @@ struct Leaving {
 // while the system puts the new one on screen.
 const OVERLAP: f32 = 0.12;
 
+/// The fitting-room turn and the midnight reveal both prepare a model
+/// ahead of time, keeping the current pose until the first eligible frame.
+#[derive(Default)]
+struct Wardrobe {
+    next: Option<Box<(Rc<Rig>, Renderer)>>,
+}
+
+impl Wardrobe {
+    fn target(&self, wearing: Outfit) -> Outfit {
+        self.next.as_ref().map_or(wearing, |next| next.0.outfit)
+    }
+
+    fn prepare<'a>(
+        outfit: Outfit,
+        renderer: &Renderer,
+        format: wgpu::TextureFormat,
+        peers: impl IntoIterator<Item = (&'a Rc<Rig>, &'a Renderer)>,
+    ) -> Result<Self> {
+        let (rig, mut next) = Renderer::for_window(
+            renderer.d.clone(),
+            renderer.q.clone(),
+            outfit,
+            format,
+            peers,
+        )?;
+        next.frugal = renderer.frugal;
+        Ok(Self {
+            next: Some(Box::new((rig, next))),
+        })
+    }
+
+    // A second window can use the prepared outfit even before the turn or
+    // countdown finishes. Keep each model paired with its own renderer.
+    fn outfits<'a>(
+        &'a self,
+        rig: &'a Rc<Rig>,
+        renderer: &'a Renderer,
+    ) -> impl Iterator<Item = (&'a Rc<Rig>, &'a Renderer)> {
+        std::iter::once((rig, renderer)).chain(self.next.as_deref().map(|(r, next)| (r, next)))
+    }
+
+    fn dress(
+        &mut self,
+        selected: Outfit,
+        pet: &mut Pet,
+        rig: &mut Rc<Rig>,
+        renderer: &mut Renderer,
+    ) -> bool {
+        if pet.can_change_outfit()
+            && let Some(next) = self.next.take_if(|next| next.0.outfit == selected)
+        {
+            (*rig, *renderer) = *next;
+            pet.change_outfit(rig);
+            return true;
+        }
+        false
+    }
+}
+
 struct Stage {
     pane: Pane,
     desktop: Option<Desktop>,
@@ -331,6 +403,7 @@ struct Stage {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     rig: Rc<Rig>,
+    wardrobe: Wardrobe,
     pet: Pet,
     habits_seed: u64,
     touch: touch::TouchInput,
@@ -341,6 +414,20 @@ struct Stage {
     next: Instant,
     hidden: bool,
     settings: Settings,
+    appearance: Appearance,
+    menu: Option<Menu>,
+    menu_pane: Option<Pane>,
+    menu_position: Option<Vec2>,
+    new_year: new_year::NewYear,
+    menu_action: Option<MenuAction>,
+    // Her own close button was clicked, as if the system's had been.
+    closed: bool,
+    lesson_cursor: Option<Vec2>,
+    // Opened since the last look, so any other pet's panel makes way.
+    menu_opened: bool,
+    #[cfg(target_os = "macos")]
+    borrowed_focus: Option<desktop::BorrowedFocus>,
+    redraw: bool,
     tutorial: Option<Tutorial>,
     output: Option<audio::Output>,
     retry_audio: Instant,
@@ -358,14 +445,18 @@ struct Stage {
     failed_output: Option<String>,
 }
 impl Stage {
-    /// On the desktop, `lesson` is the ordinary window for the tutorial.
+    fn outfits(&self) -> impl Iterator<Item = (&Rc<Rig>, &Renderer)> {
+        self.wardrobe.outfits(&self.rig, &self.renderer)
+    }
+
+    /// On the desktop, `lesson` is the tutorial's own window.
     /// Without a desktop, everything happens in `window`.
     async fn new(
         window: Option<Arc<Window>>,
         mut desktop: Option<Desktop>,
         lesson: Option<Arc<Window>>,
         settings: Settings,
-        santa: bool,
+        mut appearance: Appearance,
         language: Option<Language>,
         others: &[Stage],
     ) -> Result<Self> {
@@ -426,13 +517,12 @@ impl Stage {
             } else {
                 adapter
             };
-            let (device, queue) = adapter.request_device(&Default::default()).await?;
+            let (device, queue) = adapter
+                .request_device(&render::device_descriptor(&adapter))
+                .await?;
             (adapter, device, queue)
         };
-        let rig = match others.first() {
-            Some(stage) => stage.rig.clone(),
-            None => Rc::new(Rig::for_christmas(santa)?),
-        };
+        appearance.update_new_year(new_year::calendar());
         // Both panes must work on the same device. In particular the lesson
         // can use an ordinary Wayland window while the desktop uses a layer.
         let open = |surface, adapter: &wgpu::Adapter, device: &wgpu::Device| -> Result<_> {
@@ -442,7 +532,7 @@ impl Stage {
             };
             let target = PaneTarget::Window(window.clone());
             let surface = target.create_surface(&instance)?;
-            let front = Pane::new(target, surface, adapter, device, false)?;
+            let front = Pane::new(target, surface, adapter, device, true)?;
             anyhow::ensure!(
                 front.config.format == pane.config.format,
                 "The two windows need different formats"
@@ -492,25 +582,31 @@ impl Stage {
                 pane.surface.get_capabilities(&adapter).alpha_modes
             );
         }
-        let card = language.map(|_| Card::new(pane.size(), pane.dpi()));
+        let card = language.map(|_| Card::new(pane.size(), pane.dpi(), waiting.is_some()));
         let zoom = if language.is_some() {
             1.
         } else {
-            settings.zoom()
+            appearance.zoom()
         };
         let (view, limits) = stage(&pane, desktop.as_ref(), waiting.as_ref(), zoom);
+        let (rig, mut renderer) = Renderer::for_window(
+            device,
+            queue,
+            appearance.outfit,
+            pane.config.format,
+            others.iter().flat_map(Stage::outfits),
+        )?;
         let seed = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
         let mut pet = Pet::new(&rig, seed, limits);
         pet.set_mouse_shake_calls(settings.mouse_shake_calls);
         if let Some(home) = &desktop {
             let neighbors = others.iter().filter_map(|peer| {
                 home.same_screen(peer.desktop.as_ref()?)
-                    .then_some(peer.pet.brain.x)
+                    .then_some(peer.pet.brain.x * peer.view.scale / view.scale)
             });
             pet.brain.x = company::arrival(pet.brain.edge(), neighbors);
             pet.pose(&rig);
         }
-        let mut renderer = Renderer::new(device, queue, &rig, pane.config.format);
         renderer.frugal = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
         #[cfg(windows)]
         if renderer.frugal {
@@ -531,6 +627,7 @@ impl Stage {
             instance,
             adapter,
             rig,
+            wardrobe: Wardrobe::default(),
             pet,
             // Bring a varying time bit into the low bit on coarse clocks.
             habits_seed: seed.rotate_right(8),
@@ -541,6 +638,18 @@ impl Stage {
             next: start,
             hidden: false,
             settings,
+            appearance,
+            menu: None,
+            menu_pane: None,
+            menu_position: None,
+            new_year: Default::default(),
+            menu_action: None,
+            closed: false,
+            lesson_cursor: None,
+            menu_opened: false,
+            #[cfg(target_os = "macos")]
+            borrowed_focus: None,
+            redraw: false,
             tutorial,
             output: None,
             retry_audio: start,
@@ -569,6 +678,7 @@ impl Stage {
         }
     }
     fn resize(&mut self) {
+        self.close_menu();
         if !self.pane.resize(&self.renderer.d) {
             return;
         }
@@ -576,7 +686,8 @@ impl Stage {
         // Native resize notifications can arrive a frame later.
         if self.desktop.is_none() {
             if let Some(tutorial) = &mut self.tutorial {
-                tutorial.card = Card::new(self.pane.size(), self.pane.dpi());
+                let framed = self.waiting.is_some();
+                tutorial.card = Card::new(self.pane.size(), self.pane.dpi(), framed);
             }
             self.reframe(1., None);
         } else if self.pane.is_layer() {
@@ -589,7 +700,7 @@ impl Stage {
         let zoom = if self.tutorial.is_some() {
             1.
         } else {
-            self.settings.zoom()
+            self.appearance.zoom()
         };
         let (view, limits) = stage(
             &self.pane,
@@ -610,9 +721,6 @@ impl Stage {
     }
     fn apply_settings(&mut self, settings: Settings) {
         let old = std::mem::replace(&mut self.settings, settings);
-        if settings.size_percent != old.size_percent && self.tutorial.is_none() {
-            self.reframe(1., None);
-        }
         if settings.sound != old.sound {
             self.sync_audio();
         }
@@ -644,15 +752,10 @@ impl Stage {
             .and_then(|lesson| desktop.locate(lesson, self.view.screen(hand)))
             .or_else(|| desktop.cursor_position());
         let at = at.map(|p| desktop.follow(window, now, p, true).unwrap_or(p));
-        home.set_visible(true);
-        // An X11 window manager ignores the level of a window it has not seen.
-        #[cfg(target_os = "linux")]
-        if let Some(window) = home.winit_window() {
-            window.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
-        }
+        home.show_on_desktop();
         let pane = std::mem::replace(&mut self.pane, home);
         self.pane.resize(&self.renderer.d);
-        let (view, limits) = stage(&self.pane, Some(&desktop), None, self.settings.zoom());
+        let (view, limits) = stage(&self.pane, Some(&desktop), None, self.appearance.zoom());
         let at = at.unwrap_or(view.origin);
         let (by, old) = desktop::hand_over(&self.view, &view, hand, at);
         self.pet.relocate(by);
@@ -737,11 +840,165 @@ impl Stage {
             output.set(audio::Mix::for_output(
                 &self.pet,
                 !self.settings.sound,
-                self.hidden || self.fullscreen(),
+                self.hidden || self.fullscreen() || self.menu.is_some(),
             ));
         }
     }
+    fn close_menu(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(focus) = self.borrowed_focus.take() {
+            focus.give_back();
+        }
+        if let Some(menu) = self.menu.take() {
+            if let Some(pane) = self.menu_pane.take() {
+                self.menu_position = self.picker_position(&pane).or(self.menu_position);
+            } else if let Some(pos) = menu.position() {
+                self.menu_position = Some(pos);
+            }
+            if let Some(window) = self.pane.winit_window() {
+                window.set_cursor(winit::window::CursorIcon::Default);
+            }
+            self.redraw = true;
+            self.sync_audio();
+        }
+    }
+
+    fn dismiss_menu(&mut self) {
+        self.locate_picker();
+        if let Some(menu) = &mut self.menu {
+            menu.dismiss();
+            self.redraw = true;
+        }
+    }
+
+    fn context_menu(&mut self) {
+        if self.menu.is_some() {
+            self.dismiss_menu();
+            return;
+        }
+        if self.hidden
+            || self.fullscreen()
+            || self.tutorial.is_some()
+            || self.leaving.is_some()
+            || self.pet.pointer.is_down()
+            || self
+                .desktop
+                .as_ref()
+                .is_some_and(|d| d.carried || d.pressed)
+        {
+            return;
+        }
+        let Some(cursor) = self
+            .desktop
+            .as_ref()
+            .and_then(Desktop::cursor)
+            .or_else(|| self.pet.brain.pointer.map(|p| self.view.screen(p)))
+        else {
+            return;
+        };
+        if !desktop::on_pet(&self.pet.drawing, &self.rig, self.view.world(cursor)) {
+            return;
+        }
+        self.pet.cancel();
+        #[cfg(any(target_os = "macos", windows))]
+        if let Some(window) = self.pane.winit_window() {
+            match tray::pet_menu(window, Language::system(), self.appearance.size_percent) {
+                Ok(action) => {
+                    self.menu_action = action;
+                    // Menu tracking runs its own event loop. Don't advance
+                    // physics by all the time the user spent choosing.
+                    self.last = Instant::now();
+                    return;
+                }
+                Err(e) => eprintln!("Could not open the system menu: {e:#}"),
+            }
+        }
+        self.open_panel(cursor);
+        self.focus_menu();
+    }
+
+    // Linux layer surfaces don't have a native window menu. Keep an in-app
+    // fallback there and when the platform can't create a popup.
+    fn open_panel(&mut self, cursor: Vec2) {
+        let mut menu = Menu::new(
+            &self.renderer,
+            self.pane.config.format,
+            &self.view,
+            self.pane.dpi(),
+            cursor,
+            Language::system(),
+            self.appearance.outfit,
+        );
+        if let Some(position) = self.menu_position {
+            menu.restore_position(position);
+        }
+        self.menu = Some(menu);
+        self.menu_opened = true;
+        self.redraw = true;
+        self.sync_audio();
+    }
+
+    fn focus_menu(&mut self) {
+        let Some(window) = self.menu_pane.as_ref().unwrap_or(&self.pane).winit_window() else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        if self.desktop.is_some() && self.borrowed_focus.is_none() {
+            self.borrowed_focus = Some(desktop::BorrowedFocus::new(window));
+            return;
+        }
+        if self.menu_pane.is_some() {
+            window.focus_window();
+        }
+    }
+
+    /// Whether the tutorial's own frame took this press or release.
+    fn frame_click(&mut self, pos: Option<Vec2>, down: bool) -> bool {
+        let Some(pos) = pos.or(self.lesson_cursor) else {
+            return false;
+        };
+        let Some(tutorial) = self.tutorial.as_mut().filter(|t| t.open()) else {
+            return false;
+        };
+        match tutorial.button(pos, down) {
+            Frame::Pass => return false,
+            Frame::Taken => {}
+            Frame::Close => self.closed = true,
+            Frame::Drag => {
+                if let Some(window) = self.pane.winit_window() {
+                    let _ = window.drag_window();
+                }
+            }
+        }
+        self.redraw = true;
+        true
+    }
+
+    // Keep presses on the controls out of the pet's gesture recognizer.
+    fn menu_click(&mut self, down: bool) -> bool {
+        let Some(menu) = &mut self.menu else {
+            return false;
+        };
+        if let Some(action) = menu.click(down) {
+            self.menu_action = Some(action);
+        }
+        self.redraw = true;
+        true
+    }
+
+    fn point_at_frame(&mut self, pos: Option<Vec2>) {
+        if let Some(tutorial) = &mut self.tutorial {
+            self.lesson_cursor = pos;
+            tutorial.moved(pos);
+        }
+    }
+
     fn move_pointer(&mut self, pos: Vec2, t: f32) {
+        if let Some(menu) = &mut self.menu {
+            self.redraw |= menu.moved(pos);
+            return;
+        }
+        self.point_at_frame(Some(pos));
         let gap = t - std::mem::replace(&mut self.seen, t);
         if gap > 0.025
             && let Some(window) = self.pane.winit_window()
@@ -780,7 +1037,10 @@ impl Stage {
             Some(pos) if pos.cmpge(Vec2::ZERO).all() && pos.x < w as f32 && pos.y < h as f32 => {
                 self.move_pointer(pos, t);
             }
-            _ if self.pet.brain.pointer.is_some() => self.touch.cancel(&mut self.pet, t),
+            _ if self.pet.brain.pointer.is_some() => {
+                self.point_at_frame(None);
+                self.touch.cancel(&mut self.pet, t);
+            }
             _ => {}
         }
     }
@@ -793,10 +1053,40 @@ impl Stage {
         }
         self.carry();
         self.watch_lesson();
+        let t = self.start.elapsed().as_secs_f32();
         let Some(desktop) = &mut self.desktop else {
             return Ok(());
         };
-        let t = self.start.elapsed().as_secs_f32();
+        if self.menu_pane.is_some() {
+            // Only the separate wardrobe window owns input while it is open.
+            if self.pane.is_layer() {
+                desktop.set_pointer_region(None);
+            }
+            desktop.route(self.pane.winit_window().map(AsRef::as_ref), false)?;
+            return Ok(());
+        }
+        if let Some(menu) = &mut self.menu {
+            // A layer surface has no way to observe an outside click otherwise.
+            if self.pane.is_layer() {
+                let [w, h] = self.pane.size();
+                desktop.set_pointer_region(Some(&[(0., 0., w as f32, h as f32)]));
+            } else {
+                let (position, down) = desktop.hand();
+                if let Some(pos) = position {
+                    self.redraw |= menu.moved(pos);
+                }
+                // A release outside this screen can miss the window event.
+                if !down && menu.captures_pointer() {
+                    self.redraw |= menu.end_drag();
+                }
+                let inside = menu.captures_pointer() || position.is_some_and(|p| menu.contains(p));
+                desktop.route(self.pane.winit_window().map(AsRef::as_ref), inside)?;
+                if down && !inside {
+                    self.dismiss_menu();
+                }
+            }
+            return Ok(());
+        }
         let tracking = self.touch.accepts_mouse(t) && !desktop.pressed;
         let cursor = if !tracking {
             None
@@ -894,7 +1184,16 @@ impl Stage {
                         self.touch.cancel(&mut self.pet, t);
                     }
                 }
+                desktop::Event::ContextMenu => self.context_menu(),
+                desktop::Event::Scroll(pixels) => {
+                    if let Some(menu) = &mut self.menu {
+                        self.redraw |= menu.scroll(pixels);
+                    }
+                }
                 desktop::Event::Button(pressed) => {
+                    if self.menu_click(pressed) {
+                        continue;
+                    }
                     #[cfg(target_os = "linux")]
                     if !pressed && self.desktop.as_ref().is_some_and(|d| !d.carried) {
                         self.follow_layer(now);
@@ -1054,6 +1353,9 @@ impl Stage {
                 self.pet.ride(moved);
             }
         }
+        if switched || self.fullscreen() {
+            self.close_menu();
+        }
         if fullscreen != self.fullscreen() {
             self.sync_audio();
         }
@@ -1062,7 +1364,13 @@ impl Stage {
 
     // The rig can wake at 120 Hz. Reuse the drawing between exposures,
     // including when it slides or spins under the hand.
-    fn update(&mut self, now: Instant, draw_inline: bool) -> Result<()> {
+    fn update(
+        &mut self,
+        now: Instant,
+        draw_inline: bool,
+        midnight: Option<i32>,
+        sounds: &mut new_year::Sounds,
+    ) -> Result<()> {
         self.pump_platform(now)?;
         #[cfg(target_os = "linux")]
         self.follow_layer(now);
@@ -1081,9 +1389,43 @@ impl Stage {
         let first = self.next == self.last;
         let elapsed = now.duration_since(self.last).as_secs_f32();
         self.last = now;
-        self.pet
-            .advance(&self.rig, elapsed, self.start.elapsed().as_secs_f32());
+        if let Some(menu) = &mut self.menu {
+            let jumping = menu.jumping();
+            if menu.advance(elapsed, &self.rig, &self.pet, self.appearance.zoom()) {
+                if let Some(pane) = &self.menu_pane {
+                    // Include the landing frame so the desktop is cleared once.
+                    self.redraw |= jumping || menu.jumping();
+                    pane.request_redraw();
+                } else {
+                    self.redraw = true;
+                }
+            }
+            if menu.finished() {
+                self.close_menu();
+            }
+        }
+        // Keep the original desktop pose for the return trip. A recent
+        // press can still be using a triangle in the previous outfit.
+        if self.menu.is_none() || !self.pet.can_change_outfit() {
+            self.pet
+                .advance(&self.rig, elapsed, self.start.elapsed().as_secs_f32());
+        }
+        if self.menu.as_ref().is_none_or(Menu::ready_to_dress)
+            && self.wardrobe.dress(
+                self.appearance.outfit,
+                &mut self.pet,
+                &mut self.rig,
+                &mut self.renderer,
+            )
+        {
+            if let Some(menu) = &mut self.menu {
+                menu.change_outfit(&self.rig);
+            }
+            self.redraw = true;
+        }
         self.teach(elapsed.min(0.21));
+        let event = midnight.filter(|_| self.menu.is_none() && self.tutorial.is_none());
+        self.redraw |= self.new_year.advance(event, &mut self.pet, sounds);
         if self.output.as_ref().is_some_and(audio::Output::failed) {
             self.output = None;
         }
@@ -1102,7 +1444,9 @@ impl Stage {
         let chasing = self
             .slid
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(250));
-        let interval = if self.desktop.is_some() || self.tutorial.is_some() {
+        let interval = if self.menu.is_some() {
+            1. / 60.
+        } else if self.desktop.is_some() || self.tutorial.is_some() {
             self.pet
                 .until_next()
                 .min(if chasing { 1. / 120. } else { 1. / 60. })
@@ -1110,7 +1454,15 @@ impl Stage {
             self.pet.until_next()
         };
         self.next = now + Duration::from_secs_f32(interval);
-        if first
+        if let Some(ms) = event {
+            // Wake on the next whole second even between animation frames.
+            let beat = 1000 - ms.rem_euclid(1000);
+            self.next = self
+                .next
+                .min(now + Duration::from_millis(beat.min(16) as u64));
+        }
+        if std::mem::take(&mut self.redraw)
+            || first
             || previous != self.pet.frame
             || self.tutorial.is_some()
             || self.leaving.is_some()
@@ -1134,7 +1486,11 @@ impl Stage {
                 self.resize();
                 return Ok(());
             }
-            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
+            Err(wgpu::SurfaceError::Timeout) => {
+                // The landing can be the last change until the wardrobe closes.
+                self.redraw = true;
+                return Ok(());
+            }
             Err(e) => return Err(e.into()),
         };
         let target = frame.texture.create_view(&Default::default());
@@ -1167,8 +1523,41 @@ impl Stage {
                 size: self.pane.size(),
                 ..self.view
             };
-            self.renderer
-                .paint(&mut enc, &target, &view, &self.pet.drawing);
+            if let Some(menu) = &mut self.menu {
+                // Motion lines and speech bubbles can extend beyond the preview.
+                let comics = std::mem::replace(&mut self.pet.drawing.comics, false);
+                if self.menu_pane.is_some() {
+                    menu.paint_jump(
+                        &mut self.renderer,
+                        &mut enc,
+                        &target,
+                        &view,
+                        &self.appearance,
+                        &self.pet.drawing,
+                    );
+                } else {
+                    menu.paint(
+                        &mut self.renderer,
+                        &mut enc,
+                        &target,
+                        &view,
+                        &self.appearance,
+                        &self.pet.drawing,
+                    );
+                    if let Some(window) = self.pane.winit_window() {
+                        menu.sync_cursor(window);
+                    }
+                }
+                self.pet.drawing.comics = comics;
+            } else {
+                self.renderer
+                    .paint(&mut enc, &target, &view, &self.pet.drawing);
+            }
+            if self.menu.is_none()
+                && let Some(show) = &mut self.new_year.show
+            {
+                show.paint(&self.renderer, &mut enc, &target, &view, &self.pet.drawing);
+            }
         }
         self.renderer.submit(enc);
         frame.present();
@@ -1216,6 +1605,73 @@ impl Stage {
             )
         {
             return Ok(());
+        }
+        if self.menu_pane.is_some()
+            && matches!(
+                event,
+                WindowEvent::Focused(_)
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::CursorMoved { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::Touch(_)
+            )
+        {
+            return Ok(());
+        }
+        match &event {
+            WindowEvent::MouseInput {
+                button: MouseButton::Right,
+                state: ElementState::Pressed,
+                ..
+            } => {
+                self.context_menu();
+                return Ok(());
+            }
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state,
+                ..
+            } if self.menu_click(state.is_pressed())
+                || self.frame_click(None, state.is_pressed()) =>
+            {
+                return Ok(());
+            }
+            WindowEvent::Touch(finger)
+                if self.tutorial.is_some()
+                    && matches!(finger.phase, TouchPhase::Started | TouchPhase::Ended) =>
+            {
+                let at = Vec2::new(finger.location.x as f32, finger.location.y as f32);
+                if self.frame_click(Some(at), finger.phase == TouchPhase::Started) {
+                    return Ok(());
+                }
+            }
+            WindowEvent::CursorLeft { .. } => self.point_at_frame(None),
+            WindowEvent::MouseWheel { delta, .. } if self.menu.is_some() => {
+                use winit::event::MouseScrollDelta;
+                let pixels = match delta {
+                    MouseScrollDelta::LineDelta(_, lines) => -lines * 40.,
+                    MouseScrollDelta::PixelDelta(p) => -p.y as f32 / self.pane.dpi(),
+                };
+                self.redraw |= self.menu.as_mut().unwrap().scroll(pixels);
+                return Ok(());
+            }
+            WindowEvent::Focused(false) => self.dismiss_menu(),
+            WindowEvent::Occluded(true) => self.close_menu(),
+            WindowEvent::KeyboardInput { event, .. } if self.menu.is_some() => {
+                if event.state.is_pressed() {
+                    self.menu_action = self
+                        .menu
+                        .as_mut()
+                        .unwrap()
+                        .key(&event.logical_key, event.repeat);
+                    self.redraw = true;
+                }
+                return Ok(());
+            }
+            WindowEvent::Touch(_) if self.menu.is_some() => return Ok(()),
+            _ => {}
         }
         // A quick drag can cross a seam and end between two animation ticks.
         // Move the hand into the new view before giving gravity the release.
@@ -1422,7 +1878,7 @@ fn stage(
 ) -> (View, Vec2) {
     let ([w, h], dpi) = (pane.size(), pane.dpi());
     if let Some((home, _)) = waiting {
-        let card = Card::new([w, h], dpi);
+        let card = Card::new([w, h], dpi, true);
         let [w, h] = home.size();
         let view = card.view(&desktop::view(w, h, dpi, 1.));
         let limits = card.limits(&view);
@@ -1432,14 +1888,23 @@ fn stage(
     let limits = view.limits();
     (view, limits)
 }
+
+fn ignore_window_event(event: &WindowEvent, exiting: bool) -> bool {
+    // winit can tear down each window before App::exiting. On macOS a
+    // system quit can even send Destroyed before the exit flag is set.
+    // Clicking an individual close button goes through CloseRequested.
+    exiting || (cfg!(target_os = "macos") && matches!(event, WindowEvent::Destroyed))
+}
+
 struct App {
     stages: Vec<Stage>,
     play_habits: bool,
-    santa: Option<bool>,
-    next_calendar_check: Instant,
+    // Previously saved companions are restored in the order they are called.
+    waiting_appearances: std::collections::VecDeque<Appearance>,
     // Also carry the group across a Wayland restart after losing an output.
     launch_count: usize,
     company: company::Company,
+    new_year_sounds: new_year::Sounds,
     tray: Option<Tray>,
     updates: update::Updates,
     start_on_login: bool,
@@ -1450,61 +1915,104 @@ struct App {
     error: Option<anyhow::Error>,
 }
 impl App {
-    fn check_calendar(&mut self, now: Instant, christmas: Option<i32>) {
-        self.next_calendar_check = now + Duration::from_secs(1);
-        let setting = self.settings.santa_for(christmas);
-        // The item must disappear at midnight even if the outfit was already off.
-        if self.santa != setting {
-            self.santa = setting;
-            self.sync_tray();
+    fn prepare_outfit(&mut self, index: usize, outfit: Outfit) -> Result<()> {
+        let stage = &self.stages[index];
+        if stage.wardrobe.target(stage.rig.outfit) == outfit {
+            return Ok(());
         }
-        let santa = setting.unwrap_or(false);
-        if self.stages.first().is_none_or(|s| s.rig.santa == santa)
-            || self.stages.iter().any(|s| !s.pet.can_change_outfit())
-        {
-            return;
+        // Picking the original card again before the reveal cancels the swap.
+        if outfit == stage.rig.outfit {
+            self.stages[index].wardrobe.next = None;
+            return Ok(());
         }
-        let rig = match Rig::for_christmas(santa) {
-            Ok(rig) => Rc::new(rig),
-            Err(e) => {
-                eprintln!("Could not change Migu's outfit: {e:#}");
-                self.next_calendar_check = now + Duration::from_secs(60);
-                return;
-            }
-        };
-        for stage in &mut self.stages {
-            let renderer = &stage.renderer;
-            let mut next = Renderer::new(
-                renderer.d.clone(),
-                renderer.q.clone(),
-                &rig,
-                stage.pane.config.format,
-            );
-            next.frugal = renderer.frugal;
-            stage.renderer = next;
-            stage.rig = rig.clone();
-            stage.pet.change_outfit(&rig);
-            stage.pane.request_redraw();
-        }
+        self.stages[index].wardrobe = Wardrobe::prepare(
+            outfit,
+            &stage.renderer,
+            stage.pane.config.format,
+            self.stages.iter().flat_map(Stage::outfits),
+        )?;
+        Ok(())
     }
 
     fn sync_tray(&self) {
         if let Some(tray) = &self.tray {
-            tray.set_state(
-                self.settings,
-                self.start_on_login,
-                self.stages.len() > 1,
-                self.updates.status(),
-                self.santa,
-            );
+            tray.set_state(self.settings, self.start_on_login, self.updates.status());
         }
     }
 
+    fn save(&self) {
+        let appearances: Vec<_> = self
+            .stages
+            .iter()
+            .map(|stage| stage.appearance.clone())
+            .chain(self.waiting_appearances.iter().cloned())
+            .collect();
+        self.settings.save(self.display.as_deref(), &appearances);
+    }
+
     fn save_settings(&mut self) {
-        self.settings.save(self.display.as_deref());
+        self.save();
         for stage in &mut self.stages {
             stage.apply_settings(self.settings);
         }
+    }
+
+    fn menu_action(&mut self, el: &ActiveEventLoop, index: usize, action: MenuAction) {
+        let stage = &mut self.stages[index];
+        match action {
+            MenuAction::Close => return stage.dismiss_menu(),
+            MenuAction::Open(guide::menu::Page::Wardrobe) => {
+                stage.open_picker(el);
+                return;
+            }
+            MenuAction::Open(page) => {
+                if let Some(menu) = &mut stage.menu {
+                    menu.show(page);
+                    stage.redraw = true;
+                }
+                return;
+            }
+            MenuAction::SendHome => {
+                if self.stages.len() == 1 {
+                    el.exit();
+                } else {
+                    self.stages[index].close_menu();
+                    self.remove(index, Removal::Dismiss);
+                }
+                return;
+            }
+            MenuAction::Size(percent) => {
+                if stage.menu.as_ref().is_some_and(Menu::choosing_size) {
+                    stage.close_menu();
+                }
+                if stage.appearance.size_percent == percent {
+                    return;
+                }
+                stage.appearance.size_percent = percent;
+                if stage.tutorial.is_none() {
+                    stage.reframe(1., None);
+                }
+            }
+            MenuAction::Outfit(outfit) => {
+                let calendar = new_year::calendar();
+                if !calendar.allows(outfit) || stage.appearance.outfit == outfit {
+                    return;
+                }
+                if let Err(e) = self.prepare_outfit(index, outfit) {
+                    eprintln!("Could not change Migu's outfit: {e:#}");
+                    return;
+                }
+                let stage = &mut self.stages[index];
+                stage.appearance.select_outfit(outfit, calendar.day);
+                if stage.wardrobe.next.is_some()
+                    && let Some(menu) = &mut stage.menu
+                {
+                    menu.start_turn();
+                }
+            }
+        }
+        self.stages[index].redraw = true;
+        self.save();
     }
 
     fn carried_to(&mut self, el: &ActiveEventLoop, usage: DisplayUse) -> Option<String> {
@@ -1517,7 +2025,7 @@ impl App {
             && self.display.as_ref() != Some(&display)
         {
             self.display = Some(display);
-            self.settings.save(self.display.as_deref());
+            self.save();
         }
     }
 
@@ -1572,7 +2080,7 @@ impl App {
             } else {
                 None
             };
-            let lesson = d.lesson(attributes, guide::SIZE);
+            let lesson = d.panel(attributes, guide::SIZE, None);
             let lesson = tutorial.then(|| el.create_window(lesson)).transpose()?;
             (home, lesson)
         } else {
@@ -1605,10 +2113,14 @@ impl App {
             desktop,
             lesson.map(Arc::new),
             self.settings,
-            self.santa.unwrap_or(false),
+            self.waiting_appearances
+                .front()
+                .cloned()
+                .unwrap_or_default(),
             tutorial.then(Language::system),
             &self.stages,
         ))?;
+        self.waiting_appearances.pop_front();
         if self.play_habits
             && let [other] = self.stages.as_slice()
         {
@@ -1627,7 +2139,7 @@ impl App {
                 "Closing Migu {} after a presentation error: {error:#}",
                 index + 1
             );
-            self.remove(index);
+            self.remove(index, Removal::SurfaceFailure);
             self.sync_tray();
             return;
         }
@@ -1637,9 +2149,20 @@ impl App {
         el.exit();
     }
 
-    fn remove(&mut self, index: usize) {
+    fn close(&mut self, el: &ActiveEventLoop, index: usize) {
+        if self.stages.len() == 1 {
+            el.exit();
+        } else {
+            self.remove(index, Removal::Dismiss);
+            self.sync_tray();
+        }
+    }
+
+    fn remove(&mut self, index: usize, reason: Removal) {
         let closed_lesson = self.stages[index].waiting.is_some();
-        self.stages.remove(index);
+        let appearance = self.stages.remove(index).appearance;
+        reason.apply(appearance, &mut self.waiting_appearances);
+        self.save();
         if closed_lesson && let Some(desktop) = self.stages.iter().find_map(|s| s.desktop.as_ref())
         {
             desktop.become_pet();
@@ -1678,11 +2201,6 @@ impl ApplicationHandler<Command> for App {
                     eprintln!("Could not add Migu: {e:#}");
                 }
             }
-            Command::Remove => {
-                if self.stages.len() > 1 {
-                    self.remove(self.stages.len() - 1);
-                }
-            }
             Command::ToggleSound => {
                 self.settings.sound = !self.settings.sound;
                 self.save_settings();
@@ -1690,21 +2208,6 @@ impl ApplicationHandler<Command> for App {
             Command::ToggleMouseShake => {
                 self.settings.mouse_shake_calls = !self.settings.mouse_shake_calls;
                 self.save_settings();
-            }
-            Command::ToggleSanta => {
-                // A native menu can stay open across midnight.
-                let christmas = calendar::christmas_year();
-                if let Some(year) = christmas {
-                    self.settings.toggle_santa(year);
-                    self.settings.save(self.display.as_deref());
-                }
-                return self.check_calendar(Instant::now(), christmas);
-            }
-            Command::SetSize(percent) => {
-                if settings::SIZES.contains(&percent) && percent != self.settings.size_percent {
-                    self.settings.size_percent = percent;
-                    self.save_settings();
-                }
             }
             Command::ToggleStartup => {
                 if let Err(e) = autostart::set_enabled(!self.start_on_login) {
@@ -1763,6 +2266,24 @@ impl ApplicationHandler<Command> for App {
         }
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if ignore_window_event(&event, el.exiting()) {
+            return;
+        }
+        if let Some(index) = self
+            .stages
+            .iter()
+            .position(|s| s.menu_pane.as_ref().and_then(Pane::window_id) == Some(id))
+        {
+            match self.stages[index].picker_event(event) {
+                Ok(Some(action)) => self.menu_action(el, index, action),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("Could not draw the wardrobe: {e:#}");
+                    self.stages[index].close_menu();
+                }
+            }
+            return;
+        }
         let Some(index) = self
             .stages
             .iter()
@@ -1779,13 +2300,7 @@ impl ApplicationHandler<Command> for App {
             return;
         };
         if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
-            if self.stages.len() == 1 {
-                el.exit();
-            } else {
-                self.remove(index);
-                self.sync_tray();
-            }
-            return;
+            return self.close(el, index);
         }
         // Windowed sessions may have no system tray.
         if let WindowEvent::KeyboardInput { event, .. } = &event
@@ -1795,7 +2310,8 @@ impl ApplicationHandler<Command> for App {
             if event.physical_key == KeyCode::KeyS
                 || matches!(&event.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("s"))
             {
-                return self.user_event(el, Command::SetSize(self.settings.next_size()));
+                let size = self.stages[index].appearance.next_size();
+                return self.menu_action(el, index, MenuAction::Size(size));
             }
             if matches!(&event.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("m")) {
                 return self.user_event(el, Command::ToggleSound);
@@ -1803,6 +2319,10 @@ impl ApplicationHandler<Command> for App {
         }
         if let Err(e) = self.stages[index].handle(event) {
             self.stage_failed(el, index, e);
+        } else if std::mem::take(&mut self.stages[index].closed) {
+            self.close(el, index);
+        } else if let Some(action) = self.stages[index].menu_action.take() {
+            self.menu_action(el, index, action);
         }
     }
     fn exiting(&mut self, el: &ActiveEventLoop) {
@@ -1818,17 +2338,14 @@ impl ApplicationHandler<Command> for App {
             return;
         }
         let now = Instant::now();
-        if now >= self.next_calendar_check {
-            self.check_calendar(now, calendar::christmas_year());
-        }
         if self.updates.due(now) {
             self.updates.check(&self.proxy);
             self.sync_tray();
         }
-        let mut wake = self.next_calendar_check;
-        if let Some(update) = self.updates.next_check() {
-            wake = wake.min(update);
-        }
+        let mut wake = self
+            .updates
+            .next_check()
+            .unwrap_or(now + Duration::from_secs(60));
         // On Windows, winit returns here after a single WM_PAINT. A moving
         // window can request another paint before its neighbors get theirs.
         // Draw each changed stage on its own tick when sharing the loop.
@@ -1843,15 +2360,26 @@ impl ApplicationHandler<Command> for App {
             0
         };
         let solo = self.stages.len() == 1;
+        // All companions count together, with one set of sounds per desktop.
+        let calendar = new_year::calendar();
+        let midnight = calendar.event;
         for index in (first..self.stages.len()).chain(0..first) {
             let s = &mut self.stages[index];
+            let target = calendar.prepare(&mut s.appearance, s.rig.outfit);
+            if let Err(e) = self.prepare_outfit(index, target) {
+                eprintln!("Could not prepare Migu's outfit: {e:#}");
+            }
+            let s = &mut self.stages[index];
+            if let Some(menu) = &mut s.menu {
+                s.redraw |= menu.set_calendar(calendar);
+            }
             if now >= s.next {
                 let result = if s.hidden {
                     // An unplugged display may leave its overlay occluded.
                     s.next = now + Duration::from_secs(1);
                     s.update_windows(now).map(|_| ())
                 } else {
-                    s.update(now, draw_inline)
+                    s.update(now, draw_inline, midnight, &mut self.new_year_sounds)
                 };
                 if let Err(e) = result {
                     self.stage_failed(el, index, e);
@@ -1866,6 +2394,33 @@ impl ApplicationHandler<Command> for App {
             }
             if !s.hidden || s.desktop.is_some() {
                 wake = wake.min(s.next);
+            }
+        }
+        // One panel at a time. They would cover each other's pets.
+        if let Some(opened) = self
+            .stages
+            .iter_mut()
+            .position(|s| std::mem::take(&mut s.menu_opened))
+        {
+            for index in (0..self.stages.len()).filter(|&index| index != opened) {
+                let stage = &mut self.stages[index];
+                stage.menu_opened = false;
+                stage.dismiss_menu();
+                // The new panel now owes the focus to the same app.
+                #[cfg(target_os = "macos")]
+                if let Some(focus) = stage.borrowed_focus.take() {
+                    self.stages[opened].borrowed_focus = Some(focus);
+                }
+            }
+        }
+        // Wayland button events are polled inside Stage::update. Remove
+        // stages only after that loop, from the end to keep indices valid.
+        for index in (0..self.stages.len()).rev() {
+            if let Some(action) = self.stages[index].menu_action.take() {
+                self.menu_action(el, index, action);
+                if el.exiting() {
+                    return;
+                }
             }
         }
         if !self.settings.tutorial_done && self.stages.iter().any(|s| s.settings.tutorial_done) {
@@ -1892,7 +2447,7 @@ fn main() -> Result<()> {
     };
     #[cfg(windows)]
     desktop::identify();
-    let (mut settings, display) = Settings::load();
+    let (mut settings, display, companions) = Settings::load();
     if std::env::args_os().any(|s| s == "--tutorial") {
         settings.tutorial_done = false;
     }
@@ -1928,10 +2483,10 @@ fn main() -> Result<()> {
     let mut app = App {
         stages: Vec::new(),
         play_habits: std::env::args_os().any(|s| s == "--play-habits"),
-        santa: settings.santa_for(calendar::christmas_year()),
-        next_calendar_check: Instant::now(),
+        waiting_appearances: companions.into(),
         launch_count: update::launch_count(),
         company: company::Company::default(),
+        new_year_sounds: new_year::Sounds::default(),
         tray: None,
         updates: update::Updates::default(),
         start_on_login: autostart::enabled().unwrap_or_else(|e| {

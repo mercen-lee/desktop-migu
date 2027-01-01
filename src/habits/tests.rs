@@ -1,9 +1,10 @@
 use super::{Game, Habits};
 use crate::{
     brain::{Action::*, Intent},
+    new_year::{NewYear, Sounds},
     pet::Pet,
     render::View,
-    rig::Rig,
+    rig::{Outfit, Rig},
     touch::TouchInput,
 };
 use glam::Vec2;
@@ -234,6 +235,53 @@ fn forced_animations_do_not_count_as_input() {
     advance_frames(&mut pet, &rig, 60..180);
     near(habits(&pet).memory, 0.);
     assert!(habits(&pet).pending.is_none());
+}
+
+#[test]
+fn changing_outfits_preserves_memory_and_the_next_poke_counts_once() {
+    let rig = Rig::load().unwrap();
+    let sheep = Rig::for_outfit(Outfit::Sheep).unwrap();
+    let mut pet = member(&rig, SEED, true);
+    press_at_down(&mut pet, &rig, 0.);
+    pet.button(&rig, false, 0.1);
+    advance_frames(&mut pet, &rig, 7..120);
+    near(habits(&pet).memory, -0.2);
+
+    pet.cancel();
+    let rng = habits(&pet).rng;
+    assert!(pet.can_change_outfit());
+    pet.change_outfit(&sheep);
+    near(habits(&pet).memory, -0.2);
+    assert_eq!(habits(&pet).rng, rng);
+
+    press_at_down(&mut pet, &sheep, 2.);
+    pet.button(&sheep, false, 2.1);
+    assert_eq!(pet.brain.act, Poke);
+    advance_frames(&mut pet, &sheep, 127..240);
+    near(habits(&pet).memory, -0.36);
+}
+
+#[test]
+fn countdown_blocks_greetings_and_midnight_delight_is_not_play() {
+    let rig = Rig::load().unwrap();
+    let mut pet = member(&rig, SEED, true);
+    let mut event = NewYear::default();
+    let mut sounds = Sounds::default();
+    let rng = habits(&pet).rng;
+    advance_frames(&mut pet, &rig, 0..42);
+    assert!(pet.brain.can_greet());
+
+    event.advance(Some(-500), &mut pet, &mut sounds);
+    pet.brain.greet(1.);
+    assert_eq!(pet.brain.countdown, Some(-500));
+    assert!(!pet.brain.is_greeting());
+    event.advance(Some(0), &mut pet, &mut sounds);
+    assert_eq!(pet.brain.act, Delight);
+    event.advance(None, &mut pet, &mut sounds);
+    advance_frames(&mut pet, &rig, 42..150);
+    assert!(pet.brain.can_greet());
+    near(habits(&pet).memory, 0.);
+    assert_eq!(habits(&pet).rng, rng);
 }
 
 #[test]

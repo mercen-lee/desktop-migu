@@ -31,11 +31,12 @@ pub enum Sound {
     Skip,
     Slip,
     Jingle,
+    Firework,
 }
 use Sound::*;
 const SOUNDS: &[Sound] = &[
     Pad, Scurry, Kick, Catch, Boing, Plop, Tumble, Stomp, Poke, Squeeze, Flick, Flutter, Twinkle,
-    Heart, Notice, Huff, Sulk, Rustle, Skip, Slip, Jingle,
+    Heart, Notice, Huff, Sulk, Rustle, Skip, Slip, Jingle, Firework,
 ];
 
 #[derive(Default)]
@@ -219,6 +220,21 @@ fn make(sound: Sound) -> Vec<f32> {
             c.felt(0, 142, 3300., 0.55);
             c.pip(0, 201, [777., 560., 171.], 0.79);
             0.186
+        }
+        Firework => {
+            // A muffled thump followed by the scattered crackle of sparks.
+            c.tap(0, 108., 1.1);
+            c.felt(0, 81, 3950., 0.77);
+            c.felt(9, 330, 1430., 0.56);
+            for (i, at) in [77, 105, 156, 198, 212, 303, 322, 391, 475, 502, 628]
+                .into_iter()
+                .enumerate()
+            {
+                let gain = 0.47 - i as f32 * 0.032;
+                c.felt(at, 21 + at % 17, 5250., gain);
+                c.tap(at, 387. + (at % 71) as f32 * 5., gain * 0.58);
+            }
+            0.32
         }
         Jingle => {
             // One dry bell strike, mono 48 kHz signed little-endian PCM.

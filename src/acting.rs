@@ -2,7 +2,7 @@
 //! gestures here. Facing corrections and the physics history live elsewhere.
 use crate::{
     brain::{Action::*, BUMP_SEAT, Brain, CRY_TIME, DT, PRESS_TIME, beat, ease},
-    rig::{BODY_SCALE, Pose, Rig},
+    rig::{BODY_SCALE, Outfit, Pose, Rig},
 };
 use glam::{Quat, Vec3};
 use std::f32::consts::TAU;
@@ -39,7 +39,7 @@ pub struct Acting {
     pub reach: f32,
 }
 impl Acting {
-    fn blend_from(&mut self, old: &Self, t: f32) {
+    pub(crate) fn blend_from(&mut self, old: &Self, t: f32) {
         self.pose.blend(&old.pose, t);
         if old.face[0] == 9. || self.face[0] == 9. {
             self.face[2] += (old.face[2] - self.face[2]) * t;
@@ -65,6 +65,56 @@ impl Acting {
     }
     pub fn rotation(&self, yaw: f32) -> Quat {
         z(self.roll) * y(yaw) * x(self.pitch)
+    }
+
+    pub fn wardrobe(&mut self, r: &Rig, progress: f32, turn: f32) {
+        if progress == 1. && turn == 1. {
+            return;
+        }
+        // The camera carries the jump between the floor and the panel.
+        // Let the boots trail behind and open the sleeves for balance.
+        let flight = beat(progress, 0.08, 0.43, 0.84);
+        let push = beat(progress, 0., 0.085, 0.2);
+        let settle = beat(progress, 0.78, 0.87, 1.);
+        let inside = ease(progress, 0.38, 0.94);
+        let bend = beat(turn, 0., 0.11, 0.18) * inside;
+        let jump = ((turn - 0.135) / 0.43).clamp(0., 1.);
+        let air = 4. * jump * (1. - jump) * inside;
+        let land = beat(turn, 0.53, 0.60, 0.69) * inside;
+        let bounce = beat(turn, 0.62, 0.70, 0.79) * inside;
+        let show = ease(turn, 0.47, 0.66) * (1. - ease(turn, 0.84, 1.)) * inside;
+        self.height += 0.255 * air + 0.045 * bounce;
+        self.squash += 0.05 * push + 0.067 * settle + 0.11 * bend + 0.105 * land
+            - 0.035 * (flight + bounce)
+            - 0.044 * beat(turn, 0.13, 0.19, 0.30) * inside;
+        self.roll += 0.072 * flight - 0.065 * bend + 0.058 * show;
+        r.turn(
+            &mut self.pose,
+            r.id("Head"),
+            y(-self.face[1] * 0.28 * show)
+                * z(0.12 * show - 0.07 * air)
+                * x(0.16 * (land + bend) - 0.07 * flight),
+        );
+        let open = 0.56 * flight + 0.91 * air;
+        for (side, arm, thigh, shin) in [
+            (1., "UpperArm.L", "Thigh.L", "Shin.L"),
+            (-1., "UpperArm.R", "Thigh.R", "Shin.R"),
+        ] {
+            let lift = open + show * if side > 0. { 1.48 } else { 0.73 };
+            r.turn(&mut self.pose, r.id(arm), z(side * lift) * x(-0.44 * lift));
+            let kick = if side > 0. { flight + air } else { show };
+            // Keep the thigh inside the hem. Finish the outward sweep below
+            // the knee so the lifted boot still clears the supporting leg.
+            let sweep = z(side * 0.26 * kick);
+            r.turn(&mut self.pose, r.id(thigh), sweep * x(-0.18 * kick));
+            r.turn(&mut self.pose, r.id(shin), x(1.15 * kick) * sweep);
+        }
+        let joy = (show + air + 0.7 * land).min(1.);
+        if joy > 0.34 {
+            self.face[0] = 1.;
+            self.face[2] = joy;
+            self.pose.keys[..2].fill(0.);
+        }
     }
 }
 #[derive(Default)]
@@ -158,11 +208,15 @@ fn reach(r: &Rig, p: &mut Pose, w: f32, lift: f32, b: &Brain) {
         0.
     };
     let lean = load_direction(b);
-    let shrug = if reaching { 0.073 } else { 0.055 } * high;
-    let stagger = if reaching {
-        -0.026 * wave
+    // The fleece is sewn into the chest. Lift the paws by turning the arm
+    // instead of pulling the whole shoulder seam up to the cheek.
+    let fleece = r.outfit == Outfit::Sheep;
+    let (shrug, stagger) = if fleece {
+        (0.005 * high, -0.007 * wave)
+    } else if reaching {
+        (0.073 * high, -0.026 * wave)
     } else {
-        -0.014 * lean
+        (0.055 * high, -0.014 * lean)
     };
     // Roll the head back on its seam while the shoulders come forward.
     let base = r.globals(p);
@@ -173,12 +227,13 @@ fn reach(r: &Rig, p: &mut Pose, w: f32, lift: f32, b: &Brain) {
     let cheek = 0.41 * (crate::rig::HEAD_SCALE - BODY_SCALE);
     let clearance = (0.19 * BODY_SCALE + cheek + chin) * ease(w, 0., 0.81) * (0.46 + 0.54 * high);
     let head = r.id("Head");
+    let tuck = if fleece { 0.018 * w } else { 0. };
     p.nodes[head].p -= base[r.parent[head].unwrap()]
         .inverse()
-        .transform_vector3(Vec3::Z * clearance);
+        .transform_vector3(Vec3::new(0., tuck, clearance));
     // At toe-off the leading cuff swings past the fullest part of the
     // cheek. Bring the shoulders through just before the feet leave.
-    let forward = 0.103
+    let forward = (if fleece { 0.049 } else { 0.103 })
         + if b.act == Leap {
             0.035 * beat(b.t % 0.95, 0.04, 0.165, 0.31)
         } else {
@@ -326,6 +381,22 @@ fn perform(r: &Rig, b: &Brain, suspension: f32) -> Acting {
             }
             if act == Watch {
                 nod -= 0.06 * beat(t, 1.6, 1.86, 2.3);
+            }
+            if let Some(ms) = b.countdown {
+                // A small nod on each syllable and a little more spring
+                // in the last three. Leave the seated feet on their ledge.
+                let phase = ms.rem_euclid(1000) as f32 * 0.001;
+                let side = if ms.div_euclid(1000) % 2 == 0 {
+                    1.
+                } else {
+                    -1.
+                };
+                let emphasis = if ms >= -3000 { 1.3 } else { 1. };
+                let accent = beat(phase, 0., 0.12, 0.42) * emphasis;
+                tilt += side * 0.095 * beat(phase, 0., 0.19, 0.64);
+                nod += 0.14 * accent;
+                squash = 0.039 * accent - 0.019 * beat(phase, 0.14, 0.31, 0.53);
+                blush = 0.42;
             }
         }
         Rise => {
@@ -867,12 +938,14 @@ fn relaxed_arms(r: &Rig, p: &mut Pose, b: &Brain, roll: f32) {
                 .normalize()
         };
         let to = to.lerp(Vec3::new(0.85 * side, 0.25, 0.42), air).normalize();
-        let to = to
-            .lerp(
-                Vec3::new(side * (0.58 + 0.47 * flick), 0.81 - 0.20 * flick, 0.34),
-                wrist,
-            )
-            .normalize();
+        let goal = Vec3::new(side * (0.58 + 0.47 * flick), 0.81 - 0.20 * flick, 0.34);
+        let to = if r.outfit == Outfit::Sheep && wrist > 0. && wrist < 1. {
+            // A nearly opposite pair of directions snaps through the middle
+            // of a linear blend. Swing the wrist along the arc instead.
+            Quat::IDENTITY.slerp(Quat::from_rotation_arc(to, goal.normalize()), wrist) * to
+        } else {
+            to.lerp(goal, wrist).normalize()
+        };
         let fore = Quat::from_rotation_arc(elbow * old_fore, to);
         // Give the inner seam of the padded sleeve clearance at the waist.
         // As the chin turns across a raised cuff, roll the neck back a
@@ -884,14 +957,20 @@ fn relaxed_arms(r: &Rig, p: &mut Pose, b: &Brain, roll: f32) {
                 .inverse()
                 .transform_vector3(Vec3::Z * (0.082 * clearance));
         }
+        // The short wool sleeves need less clearance than the flared cuffs.
+        let (lift, clearance) = if r.outfit == Outfit::Sheep {
+            (0.22 * raise, 0.15 * clearance)
+        } else {
+            (raise, clearance)
+        };
         let pad =
-            0.006 + 0.019 * seated + 0.007 * swing.abs() / 0.13 + 0.062 * raise + 0.046 * clearance;
+            0.006 + 0.019 * seated + 0.007 * swing.abs() / 0.13 + 0.062 * lift + 0.046 * clearance;
         p.nodes[u].p += g[r.parent[u].unwrap()]
             .inverse()
             .transform_vector3(Vec3::new(
                 pad * side,
-                0.017 * raise,
-                0.097 * raise + 0.031 * clearance,
+                0.017 * lift,
+                0.097 * lift + 0.031 * clearance,
             ));
         r.turn(p, u, elbow);
         r.turn(p, f, fore);

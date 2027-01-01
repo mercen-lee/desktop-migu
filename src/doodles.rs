@@ -566,6 +566,37 @@ fn outside(points: &[Vec3], start: Vec2, dir: Vec2, radius: f32) -> Vec2 {
     start + dir * distance
 }
 
+// A staggered pair of glints at the reveal, followed by two as the
+// sleeves open. Use the same ink and honey highlights as the desktop pet.
+pub fn wardrobe_glints(d: &mut Drawing, turn: f32, progress: f32) {
+    d.sprites.clear();
+    if !(0.32..0.98).contains(&turn) {
+        return;
+    }
+    let mut pen = Pen {
+        sprites: &mut d.sprites,
+        limits: Vec2::splat(2.),
+        opacity: 1.,
+    };
+    for (start, x, y, size) in [
+        (0.32, -0.64, 0.66, 0.115),
+        (0.37, 0.69, 0.92, 0.087),
+        (0.51, -0.78, 1.40, 0.144),
+        (0.57, 0.78, 1.28, 0.128),
+        (0.62, -0.94, 1.19, 0.075),
+        (0.66, 0.64, 1.56, 0.077),
+    ] {
+        let t = (turn - start) / 0.32;
+        if (0. ..1.).contains(&t) {
+            let out = ease(t, 0., 0.82);
+            let pop = ease(t, 0., 0.24) * (1. - ease(t, 0.46, 1.));
+            let pos = Vec2::new(x * (0.87 + 0.24 * out), y + 0.16 * out);
+            pen.opacity = ease(progress, 0.74, 1.) * ease(pop, 0., 0.55);
+            pen.draw(Shine, pos, size * (0.4 + 0.6 * pop), x * (0.44 - t));
+        }
+    }
+}
+
 struct Pen<'a> {
     sprites: &'a mut Vec<Sprite>,
     limits: Vec2,

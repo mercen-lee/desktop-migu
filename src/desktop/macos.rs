@@ -8,8 +8,8 @@ use super::{Event, WindowRect, WorkArea};
 use glam::Vec2;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSEvent, NSScreen, NSView,
-    NSWindowCollectionBehavior as Behavior,
+    NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSEvent,
+    NSRunningApplication, NSScreen, NSView, NSWindowCollectionBehavior as Behavior, NSWorkspace,
 };
 use objc2_foundation::MainThreadMarker;
 use std::ffi::c_void;
@@ -333,6 +333,37 @@ pub fn join_all_spaces(window: &Window) {
     if let Some(window) = view.window() {
         // SAFETY: the window is retained and we are still on the main thread.
         unsafe { window.setCollectionBehavior(overlay_behavior(window.collectionBehavior())) };
+    }
+}
+
+/// A right click doesn't activate an app here, so her panel would never hear
+/// a key. Take the focus while it's open and remember whose it was.
+pub struct BorrowedFocus(Option<Retained<NSRunningApplication>>);
+
+impl BorrowedFocus {
+    pub fn new(window: &Window) -> Self {
+        // SAFETY: plain queries on the AppKit main thread.
+        let owner = unsafe {
+            NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .filter(|app| *app != NSRunningApplication::currentApplication())
+        };
+        window.focus_window();
+        Self(owner)
+    }
+
+    /// Unless another app was chosen in the meantime.
+    pub fn give_back(self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        if let Some(owner) = self.0
+            // SAFETY: a plain query on the AppKit main thread.
+            && unsafe { NSApplication::sharedApplication(mtm).isActive() }
+        {
+            // SAFETY: an app that has quit simply reports failure.
+            unsafe { owner.activateWithOptions(NSApplicationActivationOptions::empty()) };
+        }
     }
 }
 

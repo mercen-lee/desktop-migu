@@ -1,6 +1,6 @@
 //! Everything the app says in writing. The product is Desktop Migu in every
 //! language, while the pet goes by the name people use for her locally.
-//! Run tools/fonts.py after changing tutorial text. Menus use system fonts.
+//! Run tools/fonts.py after changing tutorial or per-pet menu text.
 pub const PRODUCT: &str = "Desktop Migu";
 /// How operating systems tell the app apart. Keep it equal to the bundle
 /// identifier in tools/package.sh.
@@ -27,10 +27,11 @@ pub struct Strings {
     pub update_manual: &'static str,
     pub sound: &'static str,
     pub mouse_shake_calls: &'static str,
-    pub santa: &'static str,
+    pub outfit: &'static str,
+    /// In the same order as the wardrobe preview catalog.
+    pub outfits: &'static [&'static str],
     pub size: &'static str,
     pub settings: &'static str,
-    pub sizes: [&'static str; 4],
     pub start_on_login: &'static str,
     pub website: &'static str,
     pub quit: &'static str,
@@ -67,7 +68,7 @@ impl Language {
                     ),
                     ("들어 올리기", "밐빵이를 들어주세요."),
                 ],
-                remove: "한 마리 돌려보내기",
+                remove: "돌려보내기",
                 update_checking: "업데이트 확인 중…",
                 update_current: "최신 버전 · 다시 확인",
                 update_available: "v{version} 업데이트하고 다시 시작",
@@ -77,10 +78,10 @@ impl Language {
                 update_manual: "v{version} 다운로드 페이지 열기",
                 sound: "효과음",
                 mouse_shake_calls: "마우스 흔들어 부르기",
-                santa: "산타 미쿠",
-                size: "크기",
+                outfit: "의상 선택하기",
+                outfits: &["기본", "산타", "양 잠옷"],
+                size: "크기 변경하기",
                 settings: "설정",
-                sizes: ["작게", "기본", "크게", "아주 크게"],
                 start_on_login: "컴퓨터 시작 시 자동 실행",
                 website: "공식 홈페이지",
                 quit: "밐빵이 종료",
@@ -96,7 +97,7 @@ impl Language {
                     ),
                     ("Pick up", "Pick Migu up."),
                 ],
-                remove: "Send One Home",
+                remove: "Send Home",
                 update_checking: "Checking for updates…",
                 update_current: "Up to Date · Check Again",
                 update_available: "Update to v{version} and Restart",
@@ -106,10 +107,10 @@ impl Language {
                 update_manual: "Open Download Page for v{version}",
                 sound: "Sound effects",
                 mouse_shake_calls: "Shake mouse to call",
-                santa: "Santa Miku",
-                size: "Size",
+                outfit: "Choose Outfit",
+                outfits: &["Default", "Santa", "Sheep"],
+                size: "Change Size",
                 settings: "Settings",
-                sizes: ["Small", "Normal", "Large", "Huge"],
                 start_on_login: "Start on login",
                 website: "Official Website",
                 quit: "Quit Migu",
@@ -128,7 +129,7 @@ impl Language {
                     ),
                     ("持ち上げる", "ふわを持ち上げてください。"),
                 ],
-                remove: "一人帰す",
+                remove: "帰す",
                 update_checking: "アップデートを確認中…",
                 update_current: "最新バージョン · もう一度確認",
                 update_available: "v{version} に更新して再起動",
@@ -138,10 +139,10 @@ impl Language {
                 update_manual: "v{version} のダウンロードページを開く",
                 sound: "効果音",
                 mouse_shake_calls: "マウスを振って呼ぶ",
-                santa: "サンタミク",
-                size: "大きさ",
+                outfit: "衣装を選ぶ",
+                outfits: &["通常", "サンタ", "ひつじ"],
+                size: "大きさを変える",
                 settings: "設定",
-                sizes: ["小さめ", "標準", "大きめ", "特大"],
                 start_on_login: "ログイン時に自動起動",
                 website: "公式サイト",
                 quit: "ふわを終了",
@@ -154,7 +155,7 @@ impl Language {
                     ("摸摸头", "把鼠标放在头上，左右轻轻抚摸。"),
                     ("抱起来", "把 Fufu 拎起来吧。"),
                 ],
-                remove: "送走一个",
+                remove: "送回去",
                 update_checking: "正在检查更新…",
                 update_current: "已是最新版本 · 再次检查",
                 update_available: "更新到 v{version} 并重新启动",
@@ -164,10 +165,10 @@ impl Language {
                 update_manual: "打开 v{version} 下载页面",
                 sound: "音效",
                 mouse_shake_calls: "晃动鼠标呼叫",
-                santa: "圣诞初音",
-                size: "大小",
+                outfit: "选择服装",
+                outfits: &["默认", "圣诞", "绵羊"],
+                size: "调整大小",
                 settings: "设置",
-                sizes: ["小", "默认", "大", "特大"],
                 start_on_login: "登录时自动启动",
                 website: "官方网站",
                 quit: "退出 Fufu",
@@ -196,7 +197,8 @@ mod tests {
             let text = language.strings();
             assert!(!text.remove.is_empty() && text.remove != text.quit);
             assert!(text.update_available.contains("{version}"));
-            assert!(!text.santa.is_empty());
+            assert!(!text.outfit.is_empty() && !text.size.is_empty());
+            assert!(text.outfits.iter().all(|outfit| !outfit.is_empty()));
             assert!(!text.mouse_shake_calls.is_empty());
             assert!(text.quit.contains(name));
             assert!(text.steps[1].1.contains(name) && text.steps[4].1.contains(name));

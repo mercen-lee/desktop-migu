@@ -26,6 +26,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 
 /// No monitor is connected, or none that would take the overlay.
 #[derive(Debug)]
@@ -66,7 +67,9 @@ enum InputEvent {
     Enter(f64, f64),
     Motion(f64, f64),
     Leave,
+    Scroll(f64),
     Button(bool),
+    ContextMenu,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -254,6 +257,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 .input
                 .push_back(InputEvent::Motion(surface_x, surface_y)),
             wl_pointer::Event::Leave { .. } => state.input.push_back(InputEvent::Leave),
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } => state.input.push_back(InputEvent::Scroll(value)),
             wl_pointer::Event::Button {
                 button,
                 state: value,
@@ -262,6 +270,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 let pressed = matches!(value, WEnum::Value(wl_pointer::ButtonState::Pressed));
                 state.input.push_back(InputEvent::Button(pressed));
             }
+            wl_pointer::Event::Button {
+                button: BTN_RIGHT,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => state.input.push_back(InputEvent::ContextMenu),
             _ => {}
         }
     }
@@ -655,6 +668,10 @@ impl Layer {
                         events.push(Event::PointerLeft);
                     }
                 }
+                // Pointer axis values already use the surface's logical coordinate
+                // space. Keep the sign from Wayland where positive means down.
+                InputEvent::Scroll(distance) => events.push(Event::Scroll(distance as f32)),
+                InputEvent::ContextMenu => events.push(Event::ContextMenu),
                 InputEvent::Button(pressed) => {
                     self.pointer_down = pressed;
                     self.handover_hold = false;

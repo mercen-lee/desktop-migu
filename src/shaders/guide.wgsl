@@ -11,7 +11,8 @@ struct Shape {
     @location(2) @interpolate(flat) line: vec4<f32>,
     // radius, stroke width, kind, pointer scale
     @location(3) @interpolate(flat) style: vec4<f32>,
-    // segment ends, texel origin or pointer tip
+    // segment ends, texel origin, pointer tip or, on a box, which corners
+    // stay square: top left, top right, bottom left, bottom right
     @location(4) @interpolate(flat) extra: vec4<f32>,
 };
 
@@ -60,12 +61,14 @@ fn paint(in:Shape)->vec4<f32> {
     let p=in.pos.xy;
     let width=in.style.y;
     let kind=u32(in.style.z);
-    if kind==1u {
-        // Captions are placed on whole pixels, one texel to each.
+    if kind==1u || kind==4u {
+        // Captions and outfit previews are placed on whole pixels, one texel to each.
         let k=vec2<i32>(floor(p-in.rect.xy));
         let size=vec2<i32>(in.rect.zw-in.rect.xy);
         if any(k<vec2(0)) || any(k>=size) {return vec4(0.);}
-        return ink(in.fill,textureLoad(captions,k+vec2<i32>(in.extra.xy),0).r);
+        let texel=textureLoad(captions,k+vec2<i32>(in.extra.xy),0);
+        if kind==4u {return ink(texel,in.fill.a);}
+        return ink(in.fill,texel.r);
     }
     if kind==2u {
         return ink(in.fill,cover(segment(p,in.extra.xy,in.extra.zw)-width*0.5));
@@ -77,8 +80,10 @@ fn paint(in:Shape)->vec4<f32> {
         return over(ink(vec4(in.fill.rgb,1.),cover(d)),ink(in.line,cover(d-width)))*in.fill.a;
     }
     let half=(in.rect.zw-in.rect.xy)*0.5;
-    let q=abs(p-in.rect.xy-half)-half+in.style.x;
-    let d=length(max(q,vec2(0.)))+min(max(q.x,q.y),0.)-in.style.x;
+    let middle=p-in.rect.xy-half;
+    let r=in.style.x*(1.-in.extra[u32(middle.x>0.)+2u*u32(middle.y>0.)]);
+    let q=abs(middle)-half+r;
+    let d=length(max(q,vec2(0.)))+min(max(q.x,q.y),0.)-r;
     return over(ink(in.line,cover(d)*(1.-cover(d+width))),ink(in.fill,cover(d+width)));
 }
 @fragment fn flat_shape(in:Shape)->@location(0) vec4<f32> {return paint(in);}

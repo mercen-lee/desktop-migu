@@ -1,5 +1,8 @@
-//! What the tutorial window shows. The frame, title and close button around it
-//! are the operating system's own.
+//! What the tutorial window shows, along with the outline, round corners and
+//! close button that it shares with the per-pet menu.
+pub mod menu;
+pub mod new_year;
+
 use crate::{
     brain::ease,
     lesson::{Demo, Lesson},
@@ -10,17 +13,28 @@ use crate::{
 use glam::Vec2;
 use wgpu::{util::DeviceExt, *};
 
-/// Inside the frame, in logical pixels.
+/// In logical pixels.
 pub const SIZE: Vec2 = Vec2::new(640., 470.);
 const CAPTION: f32 = 132.;
-// Her outline reaches this far below her feet, down to the window's edge.
-const SOLE: f32 = 1.;
+// She stands on the window's own outline.
+const SOLE: f32 = 2.;
+// Clear of the round corners on both sides.
+const SIDE: f32 = 20.;
+// Her own ink outlines both of her windows.
+const OUTLINE: f32 = 2.;
+const RADIUS: f32 = 22.;
+// From the top right corner to the middle of the close button.
+const CLOSE: f32 = 32.;
 
 const WHITE: [f32; 3] = [1., 1., 1.];
 const INK: [f32; 3] = [0.246, 0.196, 0.203];
 const SOFT_INK: [f32; 3] = [0.400, 0.350, 0.357];
 const MINT: [f32; 3] = [0.254, 0.783, 0.779];
 const ROSE: [f32; 3] = [1., 0.584, 0.706];
+const STAGE_LIGHT: [f32; 3] = [0.887, 0.971, 0.96];
+const FLOOR: [f32; 3] = [0.745, 0.925, 0.905];
+const PALE: [f32; 3] = [0.945, 0.957, 0.958];
+const HOVER: [f32; 3] = [0.885, 0.915, 0.916];
 const BLACK: [f32; 3] = [0.; 3];
 // The system arrow is white on Windows, and black on macOS and most of Linux.
 const ARROW: [[f32; 3]; 2] = if cfg!(windows) {
@@ -34,11 +48,26 @@ const ARROW: [[f32; 3]; 2] = if cfg!(windows) {
 pub struct Card {
     size: [u32; 2],
     dpi: f32,
+    // Without a desktop, the system draws the frame.
+    framed: bool,
 }
 
 impl Card {
-    pub fn new(size: [u32; 2], dpi: f32) -> Self {
-        Self { size, dpi }
+    pub fn new(size: [u32; 2], dpi: f32, framed: bool) -> Self {
+        Self { size, dpi, framed }
+    }
+
+    fn close(&self) -> Vec2 {
+        Vec2::new(self.size[0] as f32 - CLOSE * self.dpi, CLOSE * self.dpi)
+    }
+
+    pub fn on_close(&self, p: Vec2) -> bool {
+        self.framed && (p - self.close()).abs().max_element() < 17. * self.dpi
+    }
+
+    /// The words double as a title bar. She never gets up there.
+    pub fn on_handle(&self, p: Vec2) -> bool {
+        self.framed && p.y < CAPTION * self.dpi && !self.on_close(p)
     }
 
     /// Her desktop size, with the bottom of the window as the floor.
@@ -47,15 +76,21 @@ impl Card {
         View {
             size: self.size,
             scale: desktop.scale,
-            origin: Vec2::new((w as f32 * 0.5).round(), h as f32 - SOLE * self.dpi),
-            paper: Color::WHITE,
+            origin: Vec2::new(
+                (w as f32 * 0.5).round(),
+                (h as f32 - SOLE * self.dpi).round(),
+            ),
+            paper: if self.framed {
+                Color::TRANSPARENT
+            } else {
+                Color::WHITE
+            },
         }
     }
 
     /// She stays inside the window and below the instructions.
     pub fn limits(&self, view: &View) -> Vec2 {
-        // Far enough from the sides to stay off rounded window corners.
-        let side = view.origin.x - 8. * self.dpi;
+        let side = view.origin.x - SIDE * self.dpi;
         Vec2::new(side, view.origin.y - CAPTION * self.dpi) / view.scale
     }
 }
@@ -80,8 +115,7 @@ struct Caption {
 
 struct Sheet {
     dpi: f32,
-    titles: [Caption; 5],
-    bodies: [Caption; 5],
+    captions: Vec<Caption>,
     group: BindGroup,
 }
 
@@ -94,7 +128,7 @@ pub struct Guide {
     sheet: Option<Sheet>,
 }
 
-const CAPACITY: usize = 24;
+const CAPACITY: usize = 128;
 // Afterimages of the demonstrating cursor, and the pixels between them.
 const ECHOES: usize = 8;
 const SPACING: f32 = 10.;
@@ -123,14 +157,30 @@ impl Pen {
             extra: [0., c.row as f32, 0., 0.],
         });
     }
-    fn dot(&mut self, at: Vec2, r: f32, border: f32, rgb: [f32; 3]) {
+    fn block(&mut self, lo: Vec2, hi: Vec2, radius: f32, border: f32, rgb: [f32; 3]) {
         self.shapes.push(Shape {
-            rect: [at.x - r, at.y - r, at.x + r, at.y + r],
+            rect: [lo.x, lo.y, hi.x, hi.y],
             fill: self.color(rgb),
-            line: self.color(INK),
-            style: [r, border, 0., 0.],
+            // Without a border the edge would still pick up a hint of ink.
+            line: self.color(if border > 0. { INK } else { rgb }),
+            style: [radius, border, 0., 0.],
             extra: [0.; 4],
         });
+    }
+    fn dot(&mut self, at: Vec2, r: f32, rgb: [f32; 3]) {
+        self.block(at - r, at + r, r, 0., rgb);
+    }
+    /// The close button of both windows.
+    fn cross(&mut self, at: Vec2, scale: f32, hot: bool) {
+        if hot {
+            self.dot(at, 14. * scale, HOVER);
+        }
+        let color = if hot { INK } else { SOFT_INK };
+        let arm = 4.5 * scale;
+        for y in [-arm, arm] {
+            let end = Vec2::new(arm, y);
+            self.segment(at - end, at + end, 1.9 * scale, color);
+        }
     }
     fn segment(&mut self, a: Vec2, b: Vec2, width: f32, rgb: [f32; 3]) {
         let (lo, hi) = (a.min(b) - width, a.max(b) + width);
@@ -301,13 +351,7 @@ impl Guide {
 
     // Letter every line once. Moving to a display with another scale
     // letters them again instead of stretching the old pixels.
-    fn letter(&self, d: &Device, q: &Queue, dpi: f32) -> Sheet {
-        let steps = self.language.strings().steps;
-        let mut lines = vec![];
-        for (title, body) in steps {
-            lines.push(text::line(self.language, Weight::Bold, 32. * dpi, title));
-            lines.push(text::line(self.language, Weight::Medium, 16. * dpi, body));
-        }
+    fn letter(&self, d: &Device, q: &Queue, dpi: f32, lines: Vec<text::Line>) -> Sheet {
         let width = lines.iter().map(|l| l.width).max().unwrap();
         let mut pixels = vec![];
         let mut captions = vec![];
@@ -322,26 +366,50 @@ impl Guide {
                 pixels.resize(pixels.len().next_multiple_of(width as usize), 0);
             }
         }
+        let group = self.bind(
+            d,
+            q,
+            TextureFormat::R8Unorm,
+            width,
+            pixels.len() as u32 / width,
+            &pixels,
+        );
+        Sheet {
+            dpi,
+            captions,
+            group,
+        }
+    }
+
+    fn bind(
+        &self,
+        d: &Device,
+        q: &Queue,
+        format: TextureFormat,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> BindGroup {
         let texture = d.create_texture_with_data(
             q,
             &TextureDescriptor {
                 label: Some("Captions"),
                 size: Extent3d {
                     width,
-                    height: pixels.len() as u32 / width,
+                    height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
-                format: TextureFormat::R8Unorm,
+                format,
                 usage: TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
             util::TextureDataOrder::LayerMajor,
-            &pixels,
+            pixels,
         );
-        let group = d.create_bind_group(&BindGroupDescriptor {
+        d.create_bind_group(&BindGroupDescriptor {
             label: Some("Tutorial"),
             layout: &self.layout,
             entries: &[
@@ -356,13 +424,7 @@ impl Guide {
                     ),
                 },
             ],
-        });
-        Sheet {
-            dpi,
-            titles: std::array::from_fn(|i| captions[2 * i]),
-            bodies: std::array::from_fn(|i| captions[2 * i + 1]),
-            group,
-        }
+        })
     }
 
     /// Upload one frame. Returns the number of shapes behind and above her.
@@ -370,7 +432,13 @@ impl Guide {
         let card = scene.card;
         let dpi = card.dpi;
         if self.sheet.as_ref().is_none_or(|s| s.dpi != dpi) {
-            self.sheet = Some(self.letter(d, q, dpi));
+            let steps = self.language.strings().steps;
+            let mut lines = vec![];
+            for (title, body) in steps {
+                lines.push(text::line(self.language, Weight::Bold, 32. * dpi, title));
+                lines.push(text::line(self.language, Weight::Medium, 16. * dpi, body));
+            }
+            self.sheet = Some(self.letter(d, q, dpi, lines));
         }
         let sheet = self.sheet.as_ref().unwrap();
         let at = |x: f32, y: f32| Vec2::new(x, y) * dpi;
@@ -381,6 +449,14 @@ impl Guide {
         let lesson = scene.lesson;
         let index = lesson.step as usize;
         let done = index + usize::from(lesson.praise.is_some());
+        if card.framed {
+            // The frame stays while the words fade.
+            pen.opacity = 1.;
+            let size = Vec2::from_array(card.size.map(|v| v as f32));
+            pen.block(Vec2::ZERO, size, RADIUS * dpi, OUTLINE * dpi, WHITE);
+            pen.cross(card.close(), dpi, scene.closing);
+            pen.opacity = scene.opacity;
+        }
         // Everything hangs from one axis, with her at the foot of it.
         let middle = card.size[0] as f32 / dpi * 0.5;
         for i in 0..5 {
@@ -393,12 +469,19 @@ impl Guide {
                 (4., WHITE)
             };
             let x = middle + 20. * (i as f32 - 2.);
-            pen.dot(at(x, 28.), r * dpi, 1.5 * dpi, color);
+            let center = at(x, 28.);
+            pen.block(
+                center - r * dpi,
+                center + r * dpi,
+                r * dpi,
+                1.5 * dpi,
+                color,
+            );
         }
         let opacity = pen.opacity;
         pen.opacity *= ease(lesson.shown, 0., 0.18);
-        let title = sheet.titles[index];
-        let body = sheet.bodies[index];
+        let title = sheet.captions[2 * index];
+        let body = sheet.captions[2 * index + 1];
         let [title_x, body_x] = [title, body].map(|c| at(middle, 0.).x - c.size[0] as f32 * 0.5);
         if let Some(t) = lesson.praise {
             // A marker stroke under the title says it worked.
@@ -414,14 +497,18 @@ impl Guide {
             pen.trail(&scene.trail, view, dpi);
             pen.pointer(demo, view, dpi);
         }
-        let [w, h] = view.size;
+        self.upload(q, view.size, &pen);
+        [behind, pen.shapes.len() as u32]
+    }
+
+    fn upload(&self, q: &Queue, [w, h]: [u32; 2], pen: &Pen) {
+        debug_assert!(pen.shapes.len() <= CAPACITY);
         q.write_buffer(
             &self.screen,
             0,
             bytemuck::cast_slice(&[w as f32, h as f32, 0., 0.]),
         );
         q.write_buffer(&self.shapes, 0, bytemuck::cast_slice(&pen.shapes));
-        [behind, pen.shapes.len() as u32]
     }
 
     fn draw(&self, pass: &mut RenderPass<'_>, shapes: std::ops::Range<u32>) {
@@ -442,6 +529,8 @@ pub struct Scene<'a> {
     pub demo: Option<Demo>,
     pub trail: Vec<Demo>,
     pub opacity: f32,
+    /// The pointer is on the close button.
+    pub closing: bool,
 }
 
 impl crate::render::Renderer {

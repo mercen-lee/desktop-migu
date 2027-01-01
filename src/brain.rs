@@ -163,6 +163,8 @@ pub struct Brain {
     pub mood: Feelings,
     pub manual: bool,
     pub view_angle: Option<f32>,
+    // Milliseconds relative to midnight while joining the count or cheering.
+    pub countdown: Option<i32>,
     pub cursor_velocity: Vec2,
     pub hold: Option<Hit>,
     // A horizontal drag along the ground keeps the seated silhouette until
@@ -242,6 +244,7 @@ impl Brain {
             },
             manual: false,
             view_angle: None,
+            countdown: None,
             cursor_velocity: Vec2::ZERO,
             hold: None,
             pickup: 1.,
@@ -429,6 +432,7 @@ impl Brain {
 
     fn at_rest(&self) -> bool {
         matches!(self.act, Rest | Stand | Watch)
+            && self.countdown.is_none()
             && !self.manual
             && !self.attentive
             && !self.settled
@@ -459,6 +463,7 @@ impl Brain {
     }
 
     pub fn enter(&mut self, next: Action) {
+        self.countdown = None;
         let next = match next {
             _ if !self.settled => next,
             Chase => Watch,
@@ -1293,7 +1298,7 @@ impl Brain {
             self.enter(Land);
             return;
         }
-        if self.manual || self.tail_grip.is_some() {
+        if self.manual || self.tail_grip.is_some() || self.countdown.is_some() {
             return;
         }
         match self.act {

@@ -9,6 +9,18 @@ use glam::{Vec2, Vec3};
 use std::{collections::BTreeMap, path::PathBuf, sync::OnceLock};
 
 #[test]
+fn quitting_does_not_dismiss_saved_companions_as_their_windows_close() {
+    use WindowEvent::{CloseRequested, Destroyed};
+    assert!(ignore_window_event(&Destroyed, true));
+    assert!(ignore_window_event(&CloseRequested, true));
+    assert!(!ignore_window_event(&CloseRequested, false));
+    assert_eq!(
+        ignore_window_event(&Destroyed, false),
+        cfg!(target_os = "macos")
+    );
+}
+
+#[test]
 fn surface_format_handles_mesa_listing_16_bit_unorm_first() {
     use wgpu::TextureFormat::*;
 
@@ -130,9 +142,10 @@ fn publishing_reuses_vertices_and_keeps_display_effects() {
 }
 
 #[test]
-fn face_pipeline_covers_only_the_first_panel_in_both_outfits() {
-    let santa = Rig::for_christmas(true).unwrap();
-    for r in [rig(), &santa] {
+fn face_pipeline_covers_only_the_first_panel_in_every_outfit() {
+    let santa = Rig::for_outfit(Outfit::Santa).unwrap();
+    let sheep = Rig::for_outfit(Outfit::Sheep).unwrap();
+    for r in [rig(), &santa, &sheep] {
         let face = &r.parts[rig::FACE].indices;
         let visible = r.visible_indices();
         assert_eq!(face.start, 0);
@@ -148,9 +161,10 @@ fn face_pipeline_covers_only_the_first_panel_in_both_outfits() {
 }
 
 #[test]
-fn triangle_lookup_preserves_vertex_order_in_both_outfits() {
-    let santa = Rig::for_christmas(true).unwrap();
-    for r in [rig(), &santa] {
+fn triangle_lookup_preserves_vertex_order_in_every_outfit() {
+    let santa = Rig::for_outfit(Outfit::Santa).unwrap();
+    let sheep = Rig::for_outfit(Outfit::Sheep).unwrap();
+    for r in [rig(), &santa, &sheep] {
         let points: Vec<_> = r.skin.iter().map(|v| v.bind).collect();
         let (triangles, remainder) = r.indices.as_chunks::<3>();
         assert!(remainder.is_empty());
@@ -163,8 +177,9 @@ fn triangle_lookup_preserves_vertex_order_in_both_outfits() {
 
 #[test]
 fn santa_outfit_keeps_the_plush_animation_and_interactions() -> anyhow::Result<()> {
-    let santa = Rig::for_christmas(true)?;
-    assert!(santa.santa && !rig().santa);
+    let santa = Rig::for_outfit(Outfit::Santa)?;
+    assert_eq!(santa.outfit, Outfit::Santa);
+    assert_eq!(rig().outfit, Outfit::Default);
     assert_eq!(santa.ids, rig().ids);
     assert_eq!(santa.parts.len(), rig().parts.len());
     assert_eq!(rig().visible_indices().len(), rig().indices.len());
@@ -216,8 +231,149 @@ fn santa_outfit_keeps_the_plush_animation_and_interactions() -> anyhow::Result<(
 }
 
 #[test]
+fn sheep_pajamas_keep_the_plush_motion_hood_and_bell_interactive() -> anyhow::Result<()> {
+    let sheep = Rig::for_outfit(Outfit::Sheep)?;
+    assert_eq!(sheep.outfit, Outfit::Sheep);
+    assert_eq!(sheep.ids, rig().ids);
+    assert!(sheep.has_bell());
+    assert_eq!(
+        sheep.visible_indices().len(),
+        sheep.parts[rig::WAIST_RIBBON].indices.start
+    );
+    check_animations(&sheep);
+
+    let santa = Rig::for_outfit(Outfit::Santa)?;
+    let mut p = Pet::new(&santa, 987654321, View::new(1024, 704, 1.).limits());
+    p.brain.manual = true;
+    p.brain.view_angle = Some(0.);
+    p.brain.enter(Stand);
+    for _ in 0..24 {
+        p.step(&santa);
+    }
+    let frame = p.frame;
+    p.change_outfit(&sheep);
+    assert_eq!(p.frame, frame);
+    assert_eq!(p.drawing.points.len(), sheep.skin.len());
+    check(&p);
+    let top = p.drawing.bounds().1.y;
+    let hood = Vec2::new(p.brain.x, top - 0.04);
+    assert_eq!(p.drawing.pick(&sheep, hood).unwrap().part, rig::CAP);
+    let bell = &p.drawing.points[sheep.parts[rig::TIE].vertices.clone()];
+    let (lo, hi) = rig::bounds(bell);
+    let center = p.drawing.screen_point((lo + hi) * 0.5);
+    assert_eq!(p.drawing.pick(&sheep, center).unwrap().part, rig::TIE);
+    p.moved(&sheep, center, 1.);
+    p.button(&sheep, true, 1.);
+    p.button(&sheep, false, 1.08);
+    assert!((0..18).any(|_| {
+        p.step(&sheep);
+        p.effects.cue.sound() == Some(foley::Sound::Jingle)
+    }));
+    Ok(())
+}
+
+#[test]
+fn sheep_hood_covers_the_nape_and_stays_sewn_to_the_suit() -> Result<()> {
+    let r = &Rig::for_outfit(Outfit::Sheep)?;
+    assert!(r.parts[9].vertices.clone().any(|i| {
+        let v = r.skin[i].bind;
+        v.y < 0.9 && v.z < -0.34
+    }));
+    // Match the back half of the shoulder seam to the lower edge of the hood.
+    let mut seam = Vec::new();
+    for i in r.parts[rig::VEST].vertices.clone() {
+        let v = r.skin[i].bind;
+        if (v.y - 0.735).abs() < 1e-4 && v.z < 0. {
+            let j = r.parts[10]
+                .vertices
+                .clone()
+                .find(|&j| v.distance(r.skin[j].bind) < 1e-5)
+                .expect("gap in the back of the hood");
+            seam.push((i, j));
+        }
+    }
+    assert!(!seam.is_empty());
+    let mut p = Pet::new(r, 987654321, View::new(1024, 704, 1.).limits());
+    p.brain.manual = true;
+    for action in [Wave, Tiptoe, Rest] {
+        p.brain.enter(action);
+        for _ in 0..24 {
+            p.step(r);
+            for &(i, j) in &seam {
+                assert!(p.drawing.points[i].distance(p.drawing.points[j]) < 1e-4);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sheep_waving_and_reaching_keep_the_sleeves_short() -> Result<()> {
+    let r = &Rig::for_outfit(Outfit::Sheep)?;
+    let mut p = Pet::new(r, 987654321, View::new(1024, 704, 1.).limits());
+    p.brain.manual = true;
+    p.brain.view_angle = Some(0.);
+    p.brain.enter(Stand);
+    for _ in 0..18 {
+        p.step(r);
+    }
+    // Measure the sewn shoulder to the hoof. The bone lengths stay constant
+    // even when a translation of the upper arm stretches the fabric.
+    let lengths = |d: &render::Drawing| {
+        [0, 1].map(|i| {
+            let side = if i == 0 { 1. } else { -1. };
+            let center = |part: usize| {
+                let points = r.parts[part].vertices.clone().filter(|&j| {
+                    let v = r.skin[j].bind;
+                    if part == rig::SKIN {
+                        v.x * side > 0.
+                    } else {
+                        (0.09..0.16).contains(&(v.x * side)) && v.y > 0.69
+                    }
+                });
+                points.clone().map(|j| d.points[j]).sum::<Vec3>() / points.count() as f32
+            };
+            center(rig::SLEEVES[i]).distance(center(rig::SKIN))
+        })
+    };
+    let rest = lengths(&p.drawing);
+    let mut previous = rest;
+    p.brain.enter(Wave);
+    for _ in 0..52 {
+        p.step(r);
+        let now = lengths(&p.drawing);
+        for i in 0..2 {
+            assert!(
+                now[i] < 1.09 * rest[i],
+                "stretched sleeve {i} at {}",
+                p.frame
+            );
+            assert!(
+                (now[i] - previous[i]).abs() < 0.019,
+                "sleeve jump at {}",
+                p.frame
+            );
+        }
+        previous = now;
+        assert!(p.collisions.is_empty());
+    }
+    p.brain.pointer_event(Vec2::new(0.2, 2.4), Vec2::ZERO);
+    for action in [Tiptoe, Leap, Hang] {
+        p.brain.enter(action);
+        for _ in 0..18 {
+            p.step(r);
+            for (length, idle) in lengths(&p.drawing).into_iter().zip(rest) {
+                assert!(length < 1.18 * idle, "stretched sleeve in {action:?}");
+            }
+            assert!(p.collisions.is_empty(), "{action:?} {:?}", p.collisions);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn santa_boot_fleece_stays_above_the_red_upper() -> anyhow::Result<()> {
-    let r = Rig::for_christmas(true)?;
+    let r = Rig::for_outfit(Outfit::Santa)?;
     let print = &r.images[1];
     let [width, height] = print.size;
     for boot in rig::BOOTS {
@@ -252,7 +408,7 @@ fn santa_boot_fleece_stays_above_the_red_upper() -> anyhow::Result<()> {
 #[test]
 fn santa_bell_swings_rings_on_a_tap_and_settles() -> anyhow::Result<()> {
     use foley::Sound::{Jingle, Pad};
-    let r = &Rig::for_christmas(true)?;
+    let r = &Rig::for_outfit(Outfit::Santa)?;
     let mut p = Pet::new(r, 987654321, View::new(1024, 704, 1.).limits());
     p.brain.manual = true;
     p.brain.view_angle = Some(0.);
@@ -521,8 +677,38 @@ fn desktop_size_tracks_dpi_and_zoom_while_the_floor_stays_put() {
     assert_eq!(normal.limits(), retina.limits());
     assert_eq!(normal.scale * 2., retina.scale);
     assert_eq!(normal.scale * 1.5, large.scale);
-    assert_eq!(normal.origin, large.origin);
-    assert_eq!(normal.origin.y, 897.);
+    if cfg!(windows) {
+        for v in [normal, retina, large] {
+            assert_eq!(v.origin.y + v.ink_radius() * v.scale, v.size[1] as f32);
+        }
+    } else {
+        assert_eq!(normal.origin, large.origin);
+        assert_eq!(normal.origin.y, 897.);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_standing_shoe_reaches_the_last_row_above_the_taskbar() -> Result<()> {
+    let r = rig();
+    let mut cam = capture::Camera::new(r, 960, 800, 1.)?;
+    let mut p = pet();
+    p.brain.manual = true;
+    p.brain.x = 0.;
+    p.brain.enter(Stand);
+    steps(&mut p, 14);
+    for dpi in [1., 1.25, 1.5, 2.] {
+        for zoom in [0.5, 1., 1.5, 2.] {
+            cam.view = desktop::view(960, 800, dpi, zoom);
+            let pixels = cam.frame(&p.drawing)?;
+            let row = &pixels[pixels.len() - 960 * 4..];
+            assert!(
+                row.as_chunks::<4>().0.iter().any(|px| px[3] > 128),
+                "{dpi} {zoom}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn grab_tie(p: &mut Pet) -> Vec2 {
@@ -1977,6 +2163,51 @@ fn blinking_keeps_both_cheeks_and_the_mouth_still() -> Result<()> {
 }
 
 #[test]
+fn sheep_smile_has_two_curves_and_opens_for_speech() -> Result<()> {
+    let r = &Rig::for_outfit(Outfit::Sheep)?;
+    let mut p = Pet::new(r, 987654321, View::new(1024, 704, 1.).limits());
+    p.brain.manual = true;
+    p.brain.enter(Wave);
+    for _ in 0..24 {
+        p.step(r);
+    }
+
+    // Unfold the face at print scale so head tilt cannot skew the two arcs.
+    let mut cam = capture::Camera::new(r, 160, 112, 1.)?;
+    cam.view.scale = 1536.;
+    cam.view.origin = Vec2::new(80., 56.);
+    let mut d = render::Drawing::new(r);
+    for i in r.parts[rig::FACE].vertices.clone() {
+        let [u, v] = r.fabric[i].uv;
+        d.points[i] = Vec3::new(u - 0.5, 1164. / 1536. - v, 0.);
+    }
+    // A change of eyelids must not switch the resting mouth back to a triangle.
+    assert_eq!(p.drawing.face[0], 1.);
+    for face in [d.face, p.drawing.face] {
+        d.face = face;
+        d.finish_pose(Vec2::splat(-0.6), Vec2::splat(0.6));
+        let closed = cam.frame(&d)?;
+        let top = |x: usize| {
+            (0..112)
+                .find(|y| closed[(y * 160 + x) * 4 + 1] < 165)
+                .expect("missing smile stroke")
+        };
+        assert!(top(50) > top(22).max(top(80)) + 5);
+        assert!(top(110) > top(138).max(top(80)) + 5);
+    }
+
+    d.speech = 1.;
+    d.finish_pose(Vec2::splat(-0.6), Vec2::splat(0.6));
+    let spoken = cam.frame(&d)?;
+    let center = (56 * 160 + 80) * 4;
+    assert!(
+        (170..190).contains(&spoken[center + 1]),
+        "missing pink fill"
+    );
+    Ok(())
+}
+
+#[test]
 fn angry_mouth_closes_to_a_chevron_and_opens_to_a_triangle() -> Result<()> {
     let r = rig();
     let mut p = pet();
@@ -3031,8 +3262,8 @@ fn vest_does_not_show_through_the_collar() -> Result<()> {
 
 #[test]
 fn boot_outline_stays_closed_while_getting_up() -> Result<()> {
-    for santa in [false, true] {
-        let r = &Rig::for_christmas(santa)?;
+    for outfit in [Outfit::Default, Outfit::Santa] {
+        let r = &Rig::for_outfit(outfit)?;
         let mut p = Pet::new(r, 987654321, View::new(1024, 704, 1.).limits());
         p.brain.manual = true;
         p.brain.enter(Rise);
@@ -3054,7 +3285,7 @@ fn boot_outline_stays_closed_while_getting_up() -> Result<()> {
                     .0
                     .iter()
                     .all(|c| c[..3].iter().all(|&v| v < 105)),
-                "santa={santa}, boot row {y}"
+                "{outfit:?}, boot row {y}"
             );
         }
     }
