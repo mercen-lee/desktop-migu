@@ -118,6 +118,11 @@ pub struct Part {
     deltas: Vec<(usize, Vec<Vec3>)>,
     bend: Vec<Vec3>,
 }
+
+// A print borrows its PNG directly from the embedded GLB. Only an upload
+// needs the much larger decoded picture.
+pub struct Print(&'static [u8]);
+
 pub struct Picture {
     pub size: [u32; 2],
     pub pixels: Vec<u8>,
@@ -156,6 +161,8 @@ struct Leg {
 
 pub struct Rig {
     pub outfit: Outfit,
+    // A replacement face panel may have a different print.
+    pub uses_base_face: bool,
     bell_pin: Option<Vec3>,
     legs: [Leg; 2],
     neckline: Vec<(usize, f32)>,
@@ -169,7 +176,7 @@ pub struct Rig {
     pub fabric: Vec<Fabric>,
     pub indices: Vec<u32>,
     pub parts: Vec<Part>,
-    pub images: [Picture; 2],
+    pub images: [Print; 2],
     pub springs: serde_json::Value,
     pub cushions: Vec<(usize, usize, f32)>,
 }
@@ -183,21 +190,35 @@ fn key_range(part: usize) -> (usize, usize) {
     }
 }
 
-fn decode(data: &[u8]) -> Result<Picture> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
-    decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info()?;
-    let mut pixels = vec![0; reader.output_buffer_size().context("PNG too large")?];
-    let info = reader.next_frame(&mut pixels)?;
-    ensure!(
-        info.color_type == png::ColorType::Rgba,
-        "Unexpected print format"
-    );
-    Ok(Picture {
-        size: [info.width, info.height],
-        pixels,
-    })
+fn embedded_glb(bytes: &'static [u8]) -> Result<(gltf::Document, &'static [u8])> {
+    // Gltf::from_slice copies the binary chunk. Borrow it from the
+    // embedded asset instead, keeping the usual document validation.
+    let glb = gltf::binary::Glb::from_slice(bytes)?;
+    let Some(std::borrow::Cow::Borrowed(bin)) = glb.bin else {
+        anyhow::bail!("Expected an embedded binary section");
+    };
+    let root = gltf::json::deserialize::from_slice(&glb.json)?;
+    Ok((gltf::Document::from_json(root)?, bin))
 }
+
+impl Print {
+    pub fn decode(&self) -> Result<Picture> {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(self.0));
+        decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info()?;
+        let mut pixels = vec![0; reader.output_buffer_size().context("PNG too large")?];
+        let info = reader.next_frame(&mut pixels)?;
+        ensure!(
+            info.color_type == png::ColorType::Rgba,
+            "Unexpected print format"
+        );
+        Ok(Picture {
+            size: [info.width, info.height],
+            pixels,
+        })
+    }
+}
+
 impl Rig {
     pub fn load() -> Result<Self> {
         Self::read_model(Outfit::Default, None)
@@ -208,12 +229,11 @@ impl Rig {
             Outfit::Santa => SANTA,
             Outfit::Sheep => SHEEP,
         };
-        let suit = gltf::Gltf::from_slice(bytes)?;
-        Self::read_model(outfit, Some(&suit))
+        Self::read_model(outfit, Some(bytes))
     }
-    fn read_model(outfit: Outfit, suit: Option<&gltf::Gltf>) -> Result<Self> {
-        let doc = gltf::Gltf::from_slice(MODEL)?;
-        let bin = doc.blob.as_deref().context("No binary section")?;
+    fn read_model(outfit: Outfit, suit: Option<&'static [u8]>) -> Result<Self> {
+        let suit = suit.map(embedded_glb).transpose()?;
+        let (doc, bin) = embedded_glb(MODEL)?;
         let read = |_: gltf::Buffer<'_>| Some(bin);
         let mut ids = HashMap::new();
         let mut parent = vec![None; doc.nodes().len()];
@@ -273,8 +293,7 @@ impl Rig {
         // wardrobe shares the plush rig and clips, independent of export order.
         let mut panels = HashMap::new();
         let mut bell_pin = None;
-        if let Some(suit) = suit {
-            let bytes = suit.blob.as_deref().context("Missing wardrobe data")?;
+        if let Some((ref suit, bytes)) = suit {
             for mesh in suit.meshes() {
                 let props: serde_json::Value = serde_json::from_str(
                     mesh.extras()
@@ -304,7 +323,7 @@ impl Rig {
             }
             Ok((doc.meshes().nth(part).context("Missing panel")?, bin))
         };
-        let print = |part: usize| -> Result<Picture> {
+        let print = |part: usize| -> Result<Print> {
             let (mesh, bin) = panel(part)?;
             let material = mesh.primitives().next().context("Empty mesh")?.material();
             let tex = material
@@ -315,7 +334,11 @@ impl Rig {
             let gltf::image::Source::View { view, .. } = image.source() else {
                 anyhow::bail!("External texture")
             };
-            decode(&bin[view.offset()..view.offset() + view.length()])
+            let png = bin
+                .get(view.offset()..)
+                .and_then(|tail| tail.get(..view.length()))
+                .context("Print outside binary section")?;
+            Ok(Print(png))
         };
         let images = [print(FACE)?, print(VEST)?];
         let mut neckline = Vec::new();
@@ -539,6 +562,7 @@ impl Rig {
         });
         Ok(Self {
             outfit,
+            uses_base_face: !panels.contains_key(&FACE),
             neckline,
             bell_pin,
             legs,
@@ -833,4 +857,33 @@ impl Rig {
         }
         hit
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn failed_second_print_does_not_retain_the_first_upload() -> Result<()> {
+    use crate::render::{Renderer, adapter, device_descriptor};
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        ..Default::default()
+    });
+    let gpu = pollster::block_on(adapter(&instance, None))?;
+    let (d, q) = pollster::block_on(gpu.request_device(&device_descriptor(&gpu)))?;
+    let mut rig = Rig::load()?;
+    rig.images[1] = Print(&[]);
+
+    // No frame will submit the pending face write after the second PNG fails.
+    let allocated = || d.generate_allocator_report().unwrap().total_allocated_bytes;
+    // Complete the device's own initialization before measuring the failed uploads.
+    q.submit([]);
+    d.poll(wgpu::PollType::wait_indefinitely())?;
+    let before = allocated();
+    for _ in 0..3 {
+        assert!(
+            Renderer::new(d.clone(), q.clone(), &rig, wgpu::TextureFormat::Bgra8Unorm).is_err()
+        );
+        d.poll(wgpu::PollType::wait_indefinitely())?;
+        assert_eq!(allocated(), before);
+    }
+    Ok(())
 }

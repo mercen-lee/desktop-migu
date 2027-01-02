@@ -374,7 +374,7 @@ fn sheep_waving_and_reaching_keep_the_sleeves_short() -> Result<()> {
 #[test]
 fn santa_boot_fleece_stays_above_the_red_upper() -> anyhow::Result<()> {
     let r = Rig::for_outfit(Outfit::Santa)?;
-    let print = &r.images[1];
+    let print = r.images[1].decode()?;
     let [width, height] = print.size;
     for boot in rig::BOOTS {
         let vertices = &r.skin[r.parts[boot].vertices.clone()];
@@ -541,7 +541,7 @@ fn leg_silhouette() {
 #[test]
 fn uniform_and_stockings_use_the_embedded_print() {
     let r = rig();
-    let print = &r.images[1];
+    let print = r.images[1].decode().unwrap();
     let swatch = |i: usize| {
         let [u, v] = r.fabric[i].print_uv;
         assert!((0.0..1.0).contains(&u) && (0.0..1.0).contains(&v));

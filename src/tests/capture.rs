@@ -44,7 +44,7 @@ impl Camera {
         });
         Ok(Self {
             instance,
-            renderer: Renderer::new(d, q, r, format),
+            renderer: Renderer::new(d, q, r, format)?,
             target,
             buffer,
             pitch,
@@ -151,6 +151,22 @@ pub fn pointer(frame: &mut [u8], view: &View, cursor: glam::Vec2, pressed: bool)
             }
         }
     }
+}
+
+#[test]
+fn prints_can_be_uploaded_again_after_the_renderer_is_gone() -> Result<()> {
+    use crate::rig::Outfit;
+    for outfit in [Outfit::Default, Outfit::Santa, Outfit::Sheep] {
+        let rig = Rig::for_outfit(outfit)?;
+        let pet = crate::Pet::new(&rig, 42, View::new(320, 256, 1.).limits());
+        // Keep the model but no device or texture handles between uploads.
+        let frame = || Camera::new(&rig, 320, 256, 1.)?.frame(&pet.drawing);
+        let first = frame()?;
+        let (pixels, _) = first.as_chunks::<4>();
+        assert!(pixels.iter().any(|px| px != &pixels[0]));
+        assert!(first == frame()?);
+    }
+    Ok(())
 }
 
 #[test]
