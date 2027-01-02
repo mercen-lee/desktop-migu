@@ -31,6 +31,7 @@ The menu offers **Open Download Page** if the installed app lacks the publisherâ
 | What you want to do | How to do it |
 | --- | --- |
 | Invite a friend | Launch the app again for each extra Migu. When two rest near each other on the same screen, they sometimes wave to each other. |
+| Try play habits (experimental) | Quit the app, then start it with `migu --play-habits`. Each Migu has her own small preference for standing or sitting after play. Recent games can gradually change it. With more than one Migu, only direct taps, lifts and pats made while pressing count. When you send one Migu home, only she forgets what she learned. When you quit the app, they all forget. |
 | Change her outfit | Right-click a Migu and select **Choose Outfit** to open the fitting room in a separate window. Click an outfit and sheâ€™ll twirl to show it off. |
 | Change her size | Right-click a Migu, open the **Change Size** submenu and pick 50%, 100%, 150% or 200%. |
 | Send her home | Right-click a Migu and choose **Send Home**. Sending the last Migu home closes the app. Choose **Quit Migu** in the tray to send everyone home at once. |

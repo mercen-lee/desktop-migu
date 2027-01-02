@@ -2,6 +2,7 @@
 //! the same brain that runs on the desktop, so nothing here is staged.
 use crate::{
     brain::{Action, Intent, ease},
+    gesture::{PATTED, SwingProgress},
     pet::Pet,
 };
 use glam::Vec2;
@@ -19,11 +20,6 @@ pub enum Step {
 // Long enough to read a line that succeeds at once, then to see it succeed.
 const READ: f32 = 1.5;
 const PRAISE: f32 = 0.9;
-// Half swings in each direction. A gentle wave of the mouse reaches this
-// lean well before it is rough enough to annoy her.
-const SWINGS: u8 = 4;
-const LEAN: f32 = 0.10;
-const PATTED: f32 = 0.45;
 const LIFTED: f32 = 0.20;
 
 // How long the demonstration's path is remembered, and how finely.
@@ -45,8 +41,7 @@ pub struct Lesson {
     pub praise: Option<f32>,
     idle: f32,
     pointer: Option<Vec2>,
-    side: f32,
-    swings: u8,
+    swing: SwingProgress,
 }
 
 impl Lesson {
@@ -58,8 +53,7 @@ impl Lesson {
             praise: None,
             idle: 1.,
             pointer: None,
-            side: 0.,
-            swings: 0,
+            swing: SwingProgress::default(),
         }
     }
 
@@ -67,8 +61,7 @@ impl Lesson {
         self.step = step;
         self.shown = 0.;
         self.praise = None;
-        self.side = 0.;
-        self.swings = 0;
+        self.swing = SwingProgress::default();
         self.idle = 0.;
     }
 
@@ -78,11 +71,8 @@ impl Lesson {
             Step::Call => b.chase_active || b.act == Action::Hang,
             Step::Hang => b.act == Action::Hang,
             Step::Swing => {
-                if b.sway.abs() > LEAN && b.sway.signum() != self.side {
-                    self.side = b.sway.signum();
-                    self.swings += 1;
-                }
-                self.swings >= SWINGS
+                self.swing.sample(b.sway);
+                self.swing.complete()
             }
             Step::Pat => b.act == Action::Pat && b.t >= PATTED,
             Step::Lift => b.act == Action::Hold && b.y > LIFTED && self.shown >= READ,

@@ -15,6 +15,7 @@ mod effects;
 mod foley;
 mod gesture;
 mod guide;
+mod habits;
 mod instance;
 mod ledges;
 mod lesson;
@@ -404,6 +405,7 @@ struct Stage {
     rig: Rc<Rig>,
     wardrobe: Wardrobe,
     pet: Pet,
+    habits_seed: u64,
     touch: touch::TouchInput,
     // When the mouse was last heard of.
     seen: f32,
@@ -594,11 +596,8 @@ impl Stage {
             pane.config.format,
             others.iter().flat_map(Stage::outfits),
         )?;
-        let mut pet = Pet::new(
-            &rig,
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64,
-            limits,
-        );
+        let seed = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+        let mut pet = Pet::new(&rig, seed, limits);
         pet.set_mouse_shake_calls(settings.mouse_shake_calls);
         if let Some(home) = &desktop {
             let neighbors = others.iter().filter_map(|peer| {
@@ -630,6 +629,8 @@ impl Stage {
             rig,
             wardrobe: Wardrobe::default(),
             pet,
+            // Bring a varying time bit into the low bit on coarse clocks.
+            habits_seed: seed.rotate_right(8),
             touch: Default::default(),
             seen: 0.,
             start,
@@ -661,6 +662,20 @@ impl Stage {
             #[cfg(target_os = "linux")]
             failed_output: None,
         })
+    }
+    fn start_habits(&mut self, solo: bool) {
+        // A contact begun in the lesson can stay down through the handover.
+        if self.pet.brain.habits.is_none()
+            && !self.hidden
+            && self.tutorial.is_none()
+            && self.leaving.is_none()
+            && !self.pet.pointer.is_down()
+            && self.touch.accepts_mouse(self.start.elapsed().as_secs_f32())
+        {
+            let mut habits = habits::Habits::new(self.habits_seed);
+            habits.set_solo(solo, self.start.elapsed().as_secs_f32());
+            self.pet.brain.habits = Some(Box::new(habits));
+        }
     }
     fn resize(&mut self) {
         self.close_menu();
@@ -1361,6 +1376,9 @@ impl Stage {
         self.follow_layer(now);
         let mut slide = self.update_windows(now)?;
         if self.fullscreen() {
+            if let Some(h) = &mut self.pet.brain.habits {
+                h.cancel();
+            }
             if self.pane.is_layer() {
                 self.draw()?;
             }
@@ -1711,10 +1729,14 @@ impl Stage {
             }
             WindowEvent::Resized(_) => self.resize(),
             WindowEvent::Occluded(hide) => {
+                let changed = self.hidden != hide;
                 self.hidden = hide;
                 self.sync_audio();
                 self.last = Instant::now();
                 self.next = self.last;
+                if changed && let Some(habits) = &mut self.pet.brain.habits {
+                    habits.set_occluded(hide, now);
+                }
                 if hide {
                     self.touch.cancel(&mut self.pet, now);
                 }
@@ -1876,6 +1898,7 @@ fn ignore_window_event(event: &WindowEvent, exiting: bool) -> bool {
 
 struct App {
     stages: Vec<Stage>,
+    play_habits: bool,
     // Previously saved companions are restored in the order they are called.
     waiting_appearances: std::collections::VecDeque<Appearance>,
     // Also carry the group across a Wayland restart after losing an output.
@@ -2085,7 +2108,7 @@ impl App {
                 unsafe { app.setApplicationIconImage(Some(&icon)) };
             }
         }
-        let stage = pollster::block_on(Stage::new(
+        let mut stage = pollster::block_on(Stage::new(
             window.map(Arc::new),
             desktop,
             lesson.map(Arc::new),
@@ -2098,8 +2121,14 @@ impl App {
             &self.stages,
         ))?;
         self.waiting_appearances.pop_front();
+        if self.play_habits
+            && let [other] = self.stages.as_slice()
+        {
+            // The low bit gives a lone pet's new companion the opposite taste.
+            stage.habits_seed = (stage.habits_seed & !1) | ((other.habits_seed ^ 1) & 1);
+        }
         self.stages.push(stage);
-        self.company.changed(self.stages.len(), Instant::now());
+        self.stage_count_changed();
         Ok(())
     }
 
@@ -2138,7 +2167,22 @@ impl App {
         {
             desktop.become_pet();
         }
-        self.company.changed(self.stages.len(), Instant::now());
+        self.stage_count_changed();
+    }
+
+    fn stage_count_changed(&mut self) {
+        let count = self.stages.len();
+        self.company.changed(count, Instant::now());
+        if self.play_habits {
+            let solo = count == 1;
+            for stage in &mut self.stages {
+                if let Some(habits) = &mut stage.pet.brain.habits {
+                    habits.set_solo(solo, stage.start.elapsed().as_secs_f32());
+                } else {
+                    stage.start_habits(solo);
+                }
+            }
+        }
     }
 }
 impl ApplicationHandler<Command> for App {
@@ -2315,6 +2359,7 @@ impl ApplicationHandler<Command> for App {
         } else {
             0
         };
+        let solo = self.stages.len() == 1;
         // All companions count together, with one set of sounds per desktop.
         let calendar = new_year::calendar();
         let midnight = calendar.event;
@@ -2343,6 +2388,9 @@ impl ApplicationHandler<Command> for App {
                     }
                     return;
                 }
+            }
+            if self.play_habits {
+                s.start_habits(solo);
             }
             if !s.hidden || s.desktop.is_some() {
                 wake = wake.min(s.next);
@@ -2434,6 +2482,7 @@ fn main() -> Result<()> {
     }
     let mut app = App {
         stages: Vec::new(),
+        play_habits: std::env::args_os().any(|s| s == "--play-habits"),
         waiting_appearances: companions.into(),
         launch_count: update::launch_count(),
         company: company::Company::default(),

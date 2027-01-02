@@ -161,6 +161,13 @@ impl Pet {
         // next pose, even in the same frame as the initial grab.
         b.x = d.screen_point(self.posed_origin).x - d.shift.x + shift.x;
         b.y = (lo.y + shift.y).max(0.);
+        #[cfg(not(target_arch = "wasm32"))]
+        if b.act == Hold
+            && let Some(hit) = b.hold
+            && let Some(h) = &mut b.habits
+        {
+            h.lift_at(self.drawing.bounds().0.y, b.y, q.y - hit.pos.y);
+        }
         let changed = d.shift != shift;
         d.shift = shift;
         if let Some(pivot) = grip(&self.drawing) {

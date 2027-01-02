@@ -138,6 +138,8 @@ pub struct Rebound {
     pub side: f32,
 }
 pub struct Brain {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub habits: Option<Box<crate::habits::Habits>>,
     pub act: Action,
     pub t: f32,
     pub serial: u64,
@@ -213,6 +215,8 @@ pub struct Brain {
 impl Brain {
     pub fn new(seed: u64, limits: Vec2) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            habits: None,
             act: Rest,
             t: 0.,
             serial: 0,
@@ -423,9 +427,12 @@ impl Brain {
             (pointer - Vec2::new(self.x, self.floor() + 1.08)).length() < 1.4
                 && self.clock < self.horizon + 0.5
         });
+        self.at_rest() && self.clock >= 0.5 && !nearby_active_pointer
+    }
+
+    fn at_rest(&self) -> bool {
         matches!(self.act, Rest | Stand | Watch)
             && self.countdown.is_none()
-            && self.clock >= 0.5
             && !self.manual
             && !self.attentive
             && !self.settled
@@ -434,7 +441,6 @@ impl Brain {
             && !self.chase_active
             && self.spin.dizzy <= 0.
             && (self.y - self.floor()).abs() < 0.01
-            && !nearby_active_pointer
             && self.mood.fatigue < 0.8
             && self.mood.irritation < 0.45
     }
@@ -479,6 +485,14 @@ impl Brain {
             self.spin.clear_dizziness();
         }
         let old = self.act;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(h) = &mut self.habits {
+            if self.manual {
+                h.cancel();
+            } else {
+                h.transition(old, next);
+            }
+        }
         // Grabbing detaches the feet. Only a throw from a window keeps
         // access to the other windows' sides until the next landing.
         self.carried_from = match (old, next) {
@@ -646,6 +660,12 @@ impl Brain {
         // Keep the result of the play through the short fall and landing.
         // The visual dizziness naturally fades while she is in the air.
         self.dizzy_drop = self.spin.dizzy > 0.;
+        #[cfg(not(target_arch = "wasm32"))]
+        if (self.hard_landing || self.dizzy_drop)
+            && let Some(h) = &mut self.habits
+        {
+            h.cancel();
+        }
         self.enter(Drop);
     }
     pub fn time_to_floor(&self) -> f32 {
@@ -670,7 +690,25 @@ impl Brain {
         }
     }
     pub fn respond(&mut self, action: Intent) {
+        self.react(action, None);
+    }
+
+    pub(crate) fn respond_to_pointer(&mut self, action: Intent, held: bool) {
+        self.react(action, Some(held));
+    }
+
+    fn react(&mut self, action: Intent, _pointer_held: Option<bool>) {
         use Intent as I;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(h) = &mut self.habits {
+            match action {
+                I::Cancel | I::Shake(_) => h.cancel(),
+                // Both can turn into a lift. A tug can also force Rest before
+                // a poke or landing would have finished on its own.
+                I::Press(..) | I::Tug(_) => h.interrupt_reaction(),
+                _ => {}
+            }
+        }
         match action {
             // Only the repeated pointer shake in Gesture can start a pursuit.
             I::Call
@@ -678,6 +716,10 @@ impl Brain {
                     && !self.act.direct()
                     && !matches!(self.act, Drop | Fix | Stamp | Sulk | Trip | Bump) =>
             {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(h) = &mut self.habits {
+                    h.call(_pointer_held.is_some());
+                }
                 self.efforts = 0;
                 self.chase_active = true;
                 self.chase_until = self.clock + 11.;
@@ -687,6 +729,12 @@ impl Brain {
                 self.enter(Notice);
             }
             I::Pat if self.fringe_upset => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if _pointer_held == Some(true)
+                    && let Some(h) = &mut self.habits
+                {
+                    h.cancel();
+                }
                 self.pat_until = self.clock + 0.62;
                 self.pokes = 0;
                 if self.act != Sulk {
@@ -702,6 +750,13 @@ impl Brain {
             {
                 self.pat_until = self.clock + 0.62;
                 self.pokes = 0;
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(held) = _pointer_held
+                    && (held || self.act != Pat)
+                    && let Some(h) = &mut self.habits
+                {
+                    h.pat(held);
+                }
                 if self.act != Pat {
                     self.enter(Pat);
                 }
@@ -721,6 +776,12 @@ impl Brain {
                     self.pokes = 0;
                     self.enter(Stamp);
                 } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if _pointer_held.is_some()
+                        && let Some(h) = &mut self.habits
+                    {
+                        h.poke();
+                    }
                     self.dent = Some(hit);
                     self.mood.irritation = (self.mood.irritation + 0.24).min(1.);
                     self.enter(Poke);
@@ -759,6 +820,12 @@ impl Brain {
                 self.end = self.end.max(self.t + 0.98);
             }
             I::Grab(h) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if _pointer_held.is_some()
+                    && let Some(h) = &mut self.habits
+                {
+                    h.grab();
+                }
                 self.pickup = ease(self.y - self.floor(), 0., 0.15);
                 self.enter(Hold);
                 self.hold = Some(h);
@@ -772,6 +839,12 @@ impl Brain {
             }
             I::Release(_) | I::Cancel if matches!(self.act, Hold | Hang) => {
                 let v = if let I::Release(v) = action {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if _pointer_held.is_some()
+                        && let Some(h) = &mut self.habits
+                    {
+                        h.release_grip();
+                    }
                     v
                 } else {
                     Vec2::ZERO
@@ -792,6 +865,10 @@ impl Brain {
     /// Change the world origin, such as when the tutorial's stage gives way
     /// to the desktop. Windows are found again in the new coordinates.
     pub fn relocate(&mut self, by: Vec2) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(h) = &mut self.habits {
+            h.relocate(by.y);
+        }
         self.ledges.clear();
         self.walls.clear();
         self.support = None;
@@ -817,6 +894,10 @@ impl Brain {
         }
     }
     pub fn lost_pointer(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(h) = &mut self.habits {
+            h.cancel_contact();
+        }
         self.pointer = None;
         self.cursor_velocity = Vec2::ZERO;
         if self.act.direct() || self.tail_grip.is_some() {
@@ -831,6 +912,10 @@ impl Brain {
             return;
         }
         self.chase_active = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(h) = &mut self.habits {
+            h.cancel();
+        }
         if matches!(self.act, Notice | Chase) {
             self.go(Watch);
         } else if self.act == Rise && self.after == Chase {
@@ -1105,6 +1190,13 @@ impl Brain {
             dt,
             self.act == Drop,
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        if carried
+            && self.spin.circling()
+            && let Some(h) = &mut self.habits
+        {
+            h.cancel();
+        }
         if self.act == Hang && (self.spin.velocity.length() > 0.09 || self.spin.circling()) {
             // Deliberate play renews the grip. A quiet pointer eventually
             // lets her climb down, and a click can still end the game.
@@ -1158,6 +1250,12 @@ impl Brain {
         }
     }
     pub fn tick(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.act == Hang
+            && let Some(h) = &mut self.habits
+        {
+            h.lean(self.sway);
+        }
         self.t += DT;
         self.clock += DT;
         let t = self.t;
@@ -1255,7 +1353,15 @@ impl Brain {
                     }
                 }
             }
-            Hang if self.pointer.is_none() || t > self.end => self.drop(self.cursor_velocity),
+            Hang if self.pointer.is_none() || t > self.end => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.pointer.is_some()
+                    && let Some(h) = &mut self.habits
+                {
+                    h.release_grip();
+                }
+                self.drop(self.cursor_velocity);
+            }
             Pant => {
                 if self.pointer.is_some_and(|p| {
                     (0.55..1.66).contains(&(p.y - self.floor())) && (p.x - self.x).abs() < 1.3
@@ -1332,6 +1438,16 @@ impl Brain {
         }
         if self.support.is_some_and(|s| !s.supports(self.x)) && self.act != Leap {
             self.step_off();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.habits.is_some() && matches!(self.act, Rest | Stand | Watch) {
+            let eligible = self.at_rest();
+            if let Some(h) = &mut self.habits
+                && let Some(action) = h.choose(eligible)
+                && action != self.act
+            {
+                self.go(action);
+            }
         }
     }
     pub fn rising_fast(&self) -> bool {

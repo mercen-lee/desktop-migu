@@ -60,6 +60,7 @@ impl TouchInput {
                 still: hit.is_some(),
             });
             pet.moved(r, anchor, now);
+            pet.pointer.touch_started();
             pet.pointer.press(now, &mut pet.brain, hit, radius);
         } else if let Some(active) = self.primary.as_mut().filter(|f| f.id == id) {
             if finger.phase == TouchPhase::Cancelled {
